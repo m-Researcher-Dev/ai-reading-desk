@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Freebuff / editor
+.freebuff/
+.vscode/
+.idea/
+
+# Local user data
+data/app.db
+data/app.db-*
+data/logs/
+data/tts/
+exports/*
+!exports/.gitkeep
+
+# Dictionary archive (re-download with scripts/install_dictionary.py; DB is tracked)
+data/dictionaries/*.zip
+data/dictionaries/*.part
+data/dictionaries/*.tmp

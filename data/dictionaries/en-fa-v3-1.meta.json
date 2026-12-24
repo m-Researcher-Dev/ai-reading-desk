@@ -1,0 +1,11 @@
+{
+  "name": "English-Persian Dictionary v3.1",
+  "version": "3.1",
+  "license": "MIT",
+  "source_url": "https://github.com/shahabahreini/English-Persian-Dictionary",
+  "file_name": "English-Persian-v3.1-stardict.zip",
+  "format": "stardict",
+  "entry_count": 164524,
+  "db_file": "en-fa-v3-1.db",
+  "imported_at": "2026-12-24T23:41:13"
+}
