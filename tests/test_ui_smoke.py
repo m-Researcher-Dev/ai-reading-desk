@@ -289,6 +289,125 @@ def test_dialogs_construct_and_tts_settings(window, qapp, tmp_path):
     cards.reject()
 
 
+def test_translation_engine_ui_settings_and_panel(window, qapp, tmp_path):
+    from app.ui.dialogs import BatchTranslationDialog, SettingsDialog
+
+    pdf = make_english_pdf(tmp_path / "engine.pdf")
+    window.open_book_path(str(pdf))
+    qapp.processEvents()
+
+    assert window.panel.translation_tab.engineLabel.text().startswith("موتور ترجمه")
+    settings = SettingsDialog(window, window)
+    qapp.processEvents()
+    assert settings.trModeCombo.count() == 3
+    assert settings.trStyleCombo.count() == 3
+    assert settings.trBackendCombo.count() == 3
+    assert settings.trStatusLabel.text()
+    assert "Hy-MT3" in settings.trStatusLabel.text()
+    settings.trModeCombo.setCurrentIndex(settings.trModeCombo.findData("hy-mt3"))
+    settings.trStyleCombo.setCurrentIndex(settings.trStyleCombo.findData("technical"))
+    settings.trBackendCombo.setCurrentIndex(settings.trBackendCombo.findData("ollama"))
+    settings.llamaUrlEdit.setText("http://127.0.0.1:9099")
+    settings._save()
+    qapp.processEvents()
+    assert window.ctx.settings.get("translation_engine") == "hy-mt3"
+    assert window.ctx.settings.get("translation_style") == "technical"
+    assert window.ctx.settings.get("translation_backend") == "ollama"
+    assert window.ctx.settings.get("llama_cpp_url") == "http://127.0.0.1:9099"
+    assert window.panel.translation_tab.engineLabel.text().startswith("موتور ترجمه")
+    window.ctx.settings.set("translation_engine", "auto")
+    window.ctx.settings.set("translation_style", "scientific")
+    window.ctx.settings.set("translation_backend", "auto")
+    window.ctx.settings.set("llama_cpp_url", "http://127.0.0.1:8080")
+    settings.close()
+
+    batch = BatchTranslationDialog(window, window)
+    qapp.processEvents()
+    assert batch.engineLabel.text().startswith("موتور ترجمه")
+    batch.reject()
+
+
+def test_glossary_layers_ui_add_edit_delete_and_domain(window, qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    pdf = make_english_pdf(tmp_path / "layers.pdf")
+    window.open_book_path(str(pdf))
+    qapp.processEvents()
+    book_id = int(window.book["id"])
+    tab = window.panel.glossary_tab
+    assert tab.layerCombo.count() == 3
+    assert tab.layerCombo.currentData() == "document"
+    assert tab.domainCombo.isEnabled() is False
+    assert tab.bookDomainCombo.count() >= 13
+
+    # حوزه سند
+    index = tab.bookDomainCombo.findData("ai_ml")
+    tab.bookDomainCombo.setCurrentIndex(index)
+    qapp.processEvents()
+    assert window.ctx.repo.get_book(book_id)["domain"] == "ai_ml"
+
+    # افزودن به واژه‌نامه سند (لایه پیش‌فرض)
+    tab.englishEdit.setText("Gradient descent")
+    tab.persianEdit.setText("گرادیان نزولی کتاب")
+    tab.definitionEdit.setPlainText("توضیح آزمایشی")
+    tab.addBtn.click()
+    qapp.processEvents()
+    assert tab.table.rowCount() == 1
+    assert window.ctx.repo.glossary_map(book_id)["Gradient descent"] == "گرادیان نزولی کتاب"
+    assert window.ctx.termbase.resolve(book_id, text="Gradient descent")["Gradient descent"] == "گرادیان نزولی کتاب"
+
+    # انتخاب و ویرایش
+    tab.table.selectRow(0)
+    qapp.processEvents()
+    assert tab.englishEdit.text() == "Gradient descent"
+    tab.persianEdit.setText("گرادیان نزولی (ویرایش‌شده)")
+    tab.saveEditBtn.click()
+    qapp.processEvents()
+    assert window.ctx.repo.glossary_map(book_id)["Gradient descent"] == "گرادیان نزولی (ویرایش‌شده)"
+
+    # لایه حوزه: افزودن و حذف
+    tab.layerCombo.setCurrentIndex(tab.layerCombo.findData("domain"))
+    qapp.processEvents()
+    assert tab.domainCombo.isEnabled() is True
+    tab.domainCombo.setCurrentIndex(tab.domainCombo.findData("cs"))
+    qapp.processEvents()
+    before = tab.table.rowCount()
+    assert before >= 10  # واژه‌نامه پیش‌فرض حوزه علوم کامپیوتر
+    tab.englishEdit.setText("garbage collection")
+    tab.persianEdit.setText("جمع‌آوری زباله")
+    tab.addBtn.click()
+    qapp.processEvents()
+    assert tab.table.rowCount() == before + 1
+    rows = window.ctx.repo.list_domain_terms("cs", search="garbage collection")
+    assert rows and rows[0]["persian_equivalent"] == "جمع‌آوری زباله"
+    target_row = next(
+        i for i in range(tab.table.rowCount()) if tab.table.item(i, 0).text() == "garbage collection"
+    )
+    tab.table.selectRow(target_row)
+    qapp.processEvents()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    tab.deleteBtn.click()
+    qapp.processEvents()
+    assert window.ctx.repo.list_domain_terms("cs", search="garbage collection") == []
+
+    # لایه عمومی: افزودن
+    tab.layerCombo.setCurrentIndex(tab.layerCombo.findData("global"))
+    qapp.processEvents()
+    tab.domainCombo.setEnabled(False)
+    assert tab.termDomainCombo.isEnabled() is True
+    tab.englishEdit.setText("AI Reading Desk")
+    tab.persianEdit.setText("AI Reading Desk")
+    tab.addBtn.click()
+    qapp.processEvents()
+    assert any(
+        t["english_term"] == "AI Reading Desk" for t in window.ctx.repo.list_global_terms(search="AI Reading Desk")
+    )
+    # بازگشت به لایه سند: اصطلاح سند دوباره نمایش داده می‌شود
+    tab.layerCombo.setCurrentIndex(tab.layerCombo.findData("document"))
+    qapp.processEvents()
+    assert tab.table.rowCount() == 1
+
+
 def test_dark_theme_and_rtl(window, qapp, tmp_path):
     assert qapp.layoutDirection() == Qt.RightToLeft
     window.ctx.settings.set("theme", "dark")

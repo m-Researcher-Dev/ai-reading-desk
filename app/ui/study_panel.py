@@ -30,6 +30,7 @@ from app.ai_engine.prompts import extract_json
 from app.dictionary.ai_utils import normalize_dictionary_ai
 from app.dictionary.ipa import lookup_ipa
 from app.learning.glossary import STATUS_LABELS
+from app.learning.termbase import DOMAINS, SCOPE_LABELS, domain_label
 from app.pdf_reader.document import extract_formula_candidates
 
 from .widgets import (
@@ -337,6 +338,18 @@ class TranslationTab(QWidget):
         row.addWidget(self.historyCombo, 1)
         root.addLayout(row)
 
+        engine_row = QHBoxLayout()
+        self.engineLabel = QLabel("")
+        self.engineLabel.setWordWrap(True)
+        set_role(self.engineLabel, "hint")
+        engine_row.addWidget(self.engineLabel, 1)
+        self.engineBtn = QPushButton("موتور ترجمه")
+        self.engineBtn.setToolTip("تنظیمات موتور ترجمه و دانلود مدل Hy-MT3")
+        self.engineBtn.clicked.connect(self._open_engine_settings)
+        engine_row.addWidget(self.engineBtn)
+        root.addLayout(engine_row)
+        self.refresh_engine_status()
+
         self.statusLabel = QLabel("")
         self.statusLabel.setWordWrap(True)
         set_role(self.statusLabel, "hint")
@@ -372,6 +385,24 @@ class TranslationTab(QWidget):
         self.saveBtn.setEnabled(False)
         _set_status(self.statusLabel, "", "hint")
         self.refresh_history()
+        self.refresh_engine_status()
+
+    def refresh_engine_status(self) -> None:
+        getter = getattr(self.host.ctx, "translation_engine", None)
+        if getter is None:
+            self.engineLabel.setText("موتور ترجمه: -")
+            return
+        try:
+            text = getter.describe()
+        except Exception as exc:
+            text = f"موتور ترجمه: وضعیت قابل خواندن نیست ({exc})"
+        self.engineLabel.setText(text)
+
+    def _open_engine_settings(self) -> None:
+        opener = getattr(self.host, "open_settings", None)
+        if callable(opener):
+            opener()
+        self.refresh_engine_status()
 
     def refresh_history(self) -> None:
         self.historyCombo.blockSignals(True)
@@ -470,26 +501,31 @@ class TranslationTab(QWidget):
             self.editBox.setPlainText(data.get("translation") or "")
             self.saveBtn.setEnabled(bool((data.get("translation") or "").strip()))
             self._set_busy(False)
+            self.refresh_engine_status()
             cache_note = " — از Cache" if data.get("cached") else ""
+            engine_note = " — Hy-MT3" if data.get("engine") == "hy-mt3" else ""
             _set_status(
                 self.statusLabel,
-                f"ترجمه آماده شد (مدل: {data.get('model') or '-'}{cache_note}). می‌توانید ویرایش و ذخیره کنید.",
+                f"ترجمه آماده شد (مدل: {data.get('model') or '-'}{engine_note}{cache_note}). می‌توانید ویرایش و ذخیره کنید.",
                 "success",
             )
 
         def on_error(message):
             self.resultBrowser.setHtml(rtl(f"<span style='color:#b91c1c'>{esc(message)}</span>"))
             self._set_busy(False)
+            self.refresh_engine_status()
             _set_status(self.statusLabel, message, "error")
 
         def on_cancelled():
             self.resultBrowser.setHtml(rtl("ترجمه لغو شد."))
             self._set_busy(False)
+            self.refresh_engine_status()
             _set_status(self.statusLabel, "ترجمه لغو شد.", "hint")
 
         self._result = None
         self.saveBtn.setEnabled(False)
         self._set_busy(True)
+        self.refresh_engine_status()
         self.resultBrowser.setHtml(rtl("در حال ترجمه متن با هوش مصنوعی... (در صورت نیاز به بارگذاری مدل، ممکن است چند ثانیه طول بکشد)"))
         _set_status(self.statusLabel, "در حال پردازش...", "hint")
         self._worker = self.host.run_worker(
@@ -957,17 +993,45 @@ class GlossaryTab(QWidget):
         row.addWidget(self.sortCombo)
         root.addLayout(row)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["واژه انگلیسی", "معادل فارسی", "وضعیت", "صفحه"])
+        layer_row = QHBoxLayout()
+        layer_row.addWidget(QLabel("لایه:"))
+        self.layerCombo = QComboBox()
+        for scope in ("document", "domain", "global"):
+            self.layerCombo.addItem(SCOPE_LABELS[scope], scope)
+        self.layerCombo.currentIndexChanged.connect(self._on_layer_changed)
+        layer_row.addWidget(self.layerCombo, 1)
+        layer_row.addWidget(QLabel("حوزه:"))
+        self.domainCombo = QComboBox()
+        for code, label in DOMAINS.items():
+            if code != "general":
+                self.domainCombo.addItem(label, code)
+        self.domainCombo.currentIndexChanged.connect(self.refresh)
+        layer_row.addWidget(self.domainCombo, 1)
+        root.addLayout(layer_row)
+
+        bookmark_row = QHBoxLayout()
+        bookmark_row.addWidget(QLabel("حوزه این سند:"))
+        self.bookDomainCombo = QComboBox()
+        self.bookDomainCombo.addItem("بدون حوزه", "")
+        for code, label in DOMAINS.items():
+            if code != "general":
+                self.bookDomainCombo.addItem(label, code)
+        self.bookDomainCombo.currentIndexChanged.connect(self._on_book_domain_changed)
+        bookmark_row.addWidget(self.bookDomainCombo, 1)
+        root.addLayout(bookmark_row)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["واژه انگلیسی", "معادل فارسی", "حوزه / لایه", "وضعیت", "صفحه"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(False)
-        self.table.setColumnWidth(0, 110)
-        self.table.setColumnWidth(1, 120)
-        self.table.setColumnWidth(2, 80)
-        self.table.setColumnWidth(3, 45)
+        self.table.setColumnWidth(0, 100)
+        self.table.setColumnWidth(1, 110)
+        self.table.setColumnWidth(2, 90)
+        self.table.setColumnWidth(3, 70)
+        self.table.setColumnWidth(4, 40)
         self.table.setFixedHeight(140)
         self.table.itemSelectionChanged.connect(self._on_select)
         root.addWidget(self.table)
@@ -975,14 +1039,29 @@ class GlossaryTab(QWidget):
         form = QGridLayout()
         form.setHorizontalSpacing(6)
         form.setVerticalSpacing(4)
-        form.addWidget(QLabel("معادل فارسی:"), 0, 0)
+        form.addWidget(QLabel("واژه انگلیسی:"), 0, 0)
+        self.englishEdit = QLineEdit()
+        self.englishEdit.setLayoutDirection(Qt.LeftToRight)
+        self.englishEdit.setPlaceholderText("مثلاً gradient descent")
+        form.addWidget(self.englishEdit, 0, 1, 1, 3)
+        form.addWidget(QLabel("معادل فارسی:"), 1, 0)
         self.persianEdit = QLineEdit()
-        form.addWidget(self.persianEdit, 0, 1)
-        form.addWidget(QLabel("وضعیت:"), 0, 2)
+        form.addWidget(self.persianEdit, 1, 1)
+        form.addWidget(QLabel("وضعیت:"), 1, 2)
         self.statusCombo = QComboBox()
         for code, label in STATUS_LABELS.items():
             self.statusCombo.addItem(label, code)
-        form.addWidget(self.statusCombo, 0, 3)
+        form.addWidget(self.statusCombo, 1, 3)
+        form.addWidget(QLabel("حوزه اصطلاح:"), 2, 0)
+        self.termDomainCombo = QComboBox()
+        self.termDomainCombo.addItem("بدون حوزه", "")
+        for code, label in DOMAINS.items():
+            if code != "general":
+                self.termDomainCombo.addItem(label, code)
+        form.addWidget(self.termDomainCombo, 2, 1)
+        self.layerHint = QLabel("")
+        set_role(self.layerHint, "hint")
+        form.addWidget(self.layerHint, 2, 2, 1, 2)
         root.addLayout(form)
 
         self.definitionEdit = QPlainTextEdit()
@@ -1009,11 +1088,14 @@ class GlossaryTab(QWidget):
         self.exportCsvBtn.clicked.connect(partial(self.export, "csv"))
         self.exportMdBtn = QPushButton("خروجی Markdown")
         self.exportMdBtn.clicked.connect(partial(self.export, "md"))
-        grid.addWidget(self.saveEditBtn, 0, 0)
-        grid.addWidget(self.deleteBtn, 0, 1)
-        grid.addWidget(self.exportCsvBtn, 1, 0)
-        grid.addWidget(self.exportMdBtn, 1, 1)
-        grid.addWidget(self.flashcardsBtn, 2, 0, 1, 2)
+        self.addBtn = QPushButton("افزودن / ثبت اصطلاح")
+        self.addBtn.clicked.connect(self.add_term)
+        grid.addWidget(self.addBtn, 0, 0, 1, 2)
+        grid.addWidget(self.saveEditBtn, 1, 0)
+        grid.addWidget(self.deleteBtn, 1, 1)
+        grid.addWidget(self.exportCsvBtn, 2, 0)
+        grid.addWidget(self.exportMdBtn, 2, 1)
+        grid.addWidget(self.flashcardsBtn, 3, 0, 1, 2)
         root.addLayout(grid)
 
         self.statusLabel = QLabel("")
@@ -1021,68 +1103,150 @@ class GlossaryTab(QWidget):
         set_role(self.statusLabel, "hint")
         root.addWidget(self.statusLabel)
         root.addStretch(1)
+        self.domainCombo.setEnabled(False)
         self._set_editor_enabled(False)
 
     def _set_editor_enabled(self, enabled: bool) -> None:
-        for widget in (self.persianEdit, self.definitionEdit, self.notesEdit, self.statusCombo, self.saveEditBtn, self.deleteBtn):
+        for widget in (
+            self.englishEdit,
+            self.persianEdit,
+            self.definitionEdit,
+            self.notesEdit,
+            self.statusCombo,
+            self.termDomainCombo,
+            self.saveEditBtn,
+            self.deleteBtn,
+        ):
             widget.setEnabled(enabled)
+
+    def _current_scope(self) -> str:
+        return str(self.layerCombo.currentData() or "document")
+
+    def _current_domain(self) -> str:
+        return str(self.domainCombo.currentData() or "math")
+
+    def _terms_from_repo(self, book_id: int | None, search: str, sort: str) -> list[dict]:
+        scope = self._current_scope()
+        termbase = self.host.ctx.termbase
+        if scope == "global":
+            return termbase.list("global", search=search)
+        if scope == "domain":
+            return termbase.list("domain", domain=self._current_domain(), search=search)
+        if not book_id:
+            return []
+        rows = termbase.list("document", book_id=book_id, search=search)
+        order = {
+            "recent": lambda t: str(t.get("updated_at") or ""),
+            "status": lambda t: {"new": 0, "learning": 1, "learned": 2}.get(str(t.get("learning_status") or "new"), 0),
+            "page": lambda t: int(t.get("page_number") or 999999),
+        }.get(sort)
+        if order is not None:
+            rows = sorted(rows, key=lambda t: (order(t), str(t.get("english_term") or "").lower()), reverse=sort == "recent")
+        return rows
+
+    def _domain_display(self, term: dict) -> str:
+        scope = self._current_scope()
+        if scope == "domain":
+            return domain_label(self._current_domain())
+        if scope == "global":
+            return "عمومی" + (f" / {domain_label(term.get('domain'))}" if term.get("domain") else "")
+        return "سند" + (f" / {domain_label(term.get('domain'))}" if term.get("domain") else "")
+
+    def _on_layer_changed(self) -> None:
+        self._selected_id = None
+        self._set_editor_enabled(False)
+        self.englishEdit.clear()
+        self.persianEdit.clear()
+        self.definitionEdit.clear()
+        self.notesEdit.clear()
+        self.domainCombo.setEnabled(self._current_scope() == "domain")
+        self.termDomainCombo.setEnabled(self._current_scope() != "domain")
+        if self._current_scope() == "domain":
+            self.layerHint.setText("حوزه از انتخاب بالا تعیین می‌شود.")
+        elif self._current_scope() == "global":
+            self.layerHint.setText("واژه‌نامه عمومی؛ در صورت تداخل، حوزه و سند اولویت دارند.")
+        else:
+            self.layerHint.setText("اولویت اول: واژه‌نامه همین سند.")
+        self.refresh()
 
     def on_book_changed(self) -> None:
         self._selected_id = None
         self._loading = True
         self.searchEdit.clear()
+        self.bookDomainCombo.blockSignals(True)
+        book_id = self.host.current_book_id()
+        domain = self.host.ctx.termbase.document_domain(book_id) or ""
+        index = self.bookDomainCombo.findData(domain)
+        self.bookDomainCombo.setCurrentIndex(max(0, index))
+        self.bookDomainCombo.setEnabled(book_id is not None)
+        self.bookDomainCombo.blockSignals(False)
         self._loading = False
+        self.refresh()
+
+    def _on_book_domain_changed(self) -> None:
+        if self._loading:
+            return
+        book_id = self.host.current_book_id()
+        if not book_id:
+            return
+        self.host.ctx.termbase.set_document_domain(book_id, str(self.bookDomainCombo.currentData() or "") or None)
+        self.host.status_message("حوزه این سند ذخیره شد.")
         self.refresh()
 
     def refresh(self) -> None:
         book_id = self.host.current_book_id()
         self._book_id = book_id
+        scope = self._current_scope()
         self._loading = True
         self.table.setRowCount(0)
         self._terms = {}
-        if book_id:
-            try:
-                terms = self.host.ctx.repo.list_glossary(
-                    book_id, self.searchEdit.text().strip(), self.sortCombo.currentData() or "alpha"
-                )
-            except Exception:
-                terms = []
-            self.table.setRowCount(len(terms))
-            selected_row = -1
-            for row_index, term in enumerate(terms):
-                term_id = int(term["id"])
-                self._terms[term_id] = term
-                values = [
-                    term.get("english_term") or "",
-                    term.get("persian_equivalent") or "",
-                    STATUS_LABELS.get(term.get("learning_status") or "new", ""),
-                    str(term.get("page_number")) if term.get("page_number") is not None else "",
-                ]
-                for col, value in enumerate(values):
-                    item = QTableWidgetItem(value)
-                    item.setData(Qt.UserRole, term_id)
-                    if col == 0:
-                        item.setToolTip(term.get("definition") or "")
-                    self.table.setItem(row_index, col, item)
-                if term_id == self._selected_id:
-                    selected_row = row_index
-            if selected_row >= 0:
-                self.table.selectRow(selected_row)
-            elif self._selected_id is not None:
-                self._selected_id = None
-                self._set_editor_enabled(False)
-                self.persianEdit.clear()
-                self.definitionEdit.clear()
-                self.notesEdit.clear()
-        else:
+        terms = self._terms_from_repo(book_id, self.searchEdit.text().strip(), self.sortCombo.currentData() or "alpha")
+        if scope == "document" and book_id is None:
+            terms = []
+        self.table.setRowCount(len(terms))
+        selected_row = -1
+        for row_index, term in enumerate(terms):
+            term_id = int(term["id"])
+            self._terms[term_id] = term
+            values = [
+                term.get("english_term") or "",
+                term.get("persian_equivalent") or "",
+                self._domain_display(term),
+                STATUS_LABELS.get(term.get("learning_status") or "new", "") if scope == "document" else "",
+                str(term.get("page_number")) if term.get("page_number") is not None else "",
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, term_id)
+                if col == 0:
+                    item.setToolTip(term.get("definition") or term.get("user_notes") or "")
+                self.table.setItem(row_index, col, item)
+            if term_id == self._selected_id:
+                selected_row = row_index
+        if selected_row >= 0:
+            self.table.selectRow(selected_row)
+        elif self._selected_id is not None:
             self._selected_id = None
             self._set_editor_enabled(False)
+            self.englishEdit.clear()
+            self.persianEdit.clear()
+            self.definitionEdit.clear()
+            self.notesEdit.clear()
         self._loading = False
         count = len(self._terms)
-        if book_id:
-            _set_status(self.statusLabel, f"{count} اصطلاح در واژه‌نامه این کتاب.", "hint")
-        else:
+        scope_text = {
+            "document": "واژه‌نامه این سند",
+            "domain": f"واژه‌نامه حوزه {domain_label(self._current_domain())}",
+            "global": "واژه‌نامه عمومی",
+        }[scope]
+        if scope == "document" and book_id is None:
             _set_status(self.statusLabel, "ابتدا یک کتاب باز کنید.", "hint")
+        else:
+            _set_status(
+                self.statusLabel,
+                f"{count} اصطلاح در {scope_text}. اولویت اعمال: سند > حوزه > عمومی.",
+                "hint",
+            )
 
     def _on_select(self) -> None:
         if self._loading:
@@ -1098,23 +1262,71 @@ class GlossaryTab(QWidget):
             return
         self._selected_id = int(term_id)
         self._set_editor_enabled(True)
+        self.englishEdit.setText(term.get("english_term") or "")
         self.persianEdit.setText(term.get("persian_equivalent") or "")
         self.definitionEdit.setPlainText(term.get("definition") or "")
         self.notesEdit.setText(term.get("user_notes") or "")
         index = self.statusCombo.findData(term.get("learning_status") or "new")
         self.statusCombo.setCurrentIndex(max(0, index))
+        index = self.termDomainCombo.findData(term.get("domain") or "")
+        self.termDomainCombo.setCurrentIndex(max(0, index))
+
+    def add_term(self) -> None:
+        scope = self._current_scope()
+        english = self.englishEdit.text().strip()
+        persian = self.persianEdit.text().strip()
+        if not english:
+            _set_status(self.statusLabel, "واژه انگلیسی را بنویسید.", "error")
+            return
+        if not persian:
+            _set_status(self.statusLabel, "معادل فارسی را بنویسید.", "error")
+            return
+        book_id = self.host.current_book_id()
+        domain = self.termDomainCombo.currentData() or None
+        try:
+            self.host.ctx.termbase.add(
+                scope,
+                english,
+                persian,
+                definition=self.definitionEdit.toPlainText().strip(),
+                user_notes=self.notesEdit.text().strip(),
+                domain=self._current_domain() if scope == "domain" else domain,
+                book_id=book_id,
+            )
+        except Exception as exc:
+            _set_status(self.statusLabel, f"ثبت اصطلاح ناموفق بود: {exc}", "error")
+            return
+        self._selected_id = None
+        self.englishEdit.clear()
+        self.persianEdit.clear()
+        self.definitionEdit.clear()
+        self.notesEdit.clear()
+        self._set_editor_enabled(False)
+        self.refresh()
+        _set_status(self.statusLabel, "اصطلاح ثبت شد.", "success")
+        self.host.status_message("اصطلاح به واژه‌نامه اضافه شد.")
 
     def save_edit(self) -> None:
         if not self._selected_id:
             return
+        scope = self._current_scope()
+        fields = {
+            "english_term": self.englishEdit.text().strip(),
+            "persian_equivalent": self.persianEdit.text().strip(),
+            "definition": self.definitionEdit.toPlainText().strip(),
+            "user_notes": self.notesEdit.text().strip(),
+        }
+        if scope == "document":
+            fields["learning_status"] = self.statusCombo.currentData() or "new"
+        if not fields["english_term"]:
+            _set_status(self.statusLabel, "واژه انگلیسی نمی‌تواند خالی باشد.", "error")
+            return
+        if scope == "global":
+            fields["domain"] = self.termDomainCombo.currentData() or None
+        elif scope == "document":
+            fields["domain"] = self.termDomainCombo.currentData() or None
         try:
-            self.host.ctx.repo.update_glossary_term(
-                self._selected_id,
-                persian_equivalent=self.persianEdit.text().strip(),
-                definition=self.definitionEdit.toPlainText().strip(),
-                user_notes=self.notesEdit.text().strip(),
-                learning_status=self.statusCombo.currentData() or "new",
-            )
+            self.host.ctx.termbase.update(scope, self._selected_id, **fields)
         except Exception as exc:
             _set_status(self.statusLabel, f"ذخیره ناموفق بود: {exc}", "error")
             return
@@ -1131,8 +1343,13 @@ class GlossaryTab(QWidget):
         )
         if answer != QMessageBox.Yes:
             return
-        self.host.ctx.repo.delete_glossary_term(self._selected_id)
+        try:
+            self.host.ctx.termbase.delete(self._current_scope(), self._selected_id)
+        except Exception as exc:
+            _set_status(self.statusLabel, f"حذف ناموفق بود: {exc}", "error")
+            return
         self._selected_id = None
+        self.englishEdit.clear()
         self.persianEdit.clear()
         self.definitionEdit.clear()
         self.notesEdit.clear()

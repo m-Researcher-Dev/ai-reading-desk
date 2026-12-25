@@ -42,6 +42,7 @@ from app.dictionary.tts import (
     pokka_status,
 )
 from app.learning.glossary import STATUS_LABELS
+from app.translation.engine import HY_MT3, STYLE_LABELS, llama_serve_command
 
 from .widgets import esc, rtl, set_role
 from .workers import Worker
@@ -272,6 +273,7 @@ class SettingsDialog(QDialog):
         self._load_values()
         self._refresh_tts_info()
         self._refresh_models()
+        self._refresh_translation_engine()
         self._refresh_sources()
         self._refresh_backup_info()
 
@@ -467,6 +469,66 @@ class SettingsDialog(QDialog):
         page = QWidget()
         root = QVBoxLayout(page)
 
+        tr_box = QGroupBox("موتور اصلی ترجمه: Tencent Hy-MT3-1.8B-GGUF (Q4_K_M، مجوز Apache 2.0)")
+        tr_form = QFormLayout(tr_box)
+        self.trStatusLabel = QLabel("")
+        self.trStatusLabel.setWordWrap(True)
+        tr_form.addRow("وضعیت:", self.trStatusLabel)
+
+        self.trModeCombo = QComboBox()
+        self.trModeCombo.addItem("خودکار — Hy-MT3 در صورت نصب، وگرنه مدل عمومی Ollama", "auto")
+        self.trModeCombo.addItem("فقط Hy-MT3 (اگر نصب نباشد ترجمه انجام نمی‌شود)", "hy-mt3")
+        self.trModeCombo.addItem("مدل عمومی Ollama (Hy-MT3 غیرفعال)", "general")
+        tr_form.addRow("حالت ترجمه:", self.trModeCombo)
+
+        self.trStyleCombo = QComboBox()
+        for style_id, label in STYLE_LABELS.items():
+            self.trStyleCombo.addItem(label, style_id)
+        tr_form.addRow("سبک ترجمه:", self.trStyleCombo)
+
+        self.trBackendCombo = QComboBox()
+        self.trBackendCombo.addItem("خودکار — اول Ollama، سپس llama.cpp", "auto")
+        self.trBackendCombo.addItem("فقط Ollama", "ollama")
+        self.trBackendCombo.addItem("فقط llama.cpp (سرور سازگار با OpenAI)", "llama_cpp")
+        tr_form.addRow("موتور اجرا:", self.trBackendCombo)
+
+        self.llamaUrlEdit = QLineEdit()
+        self.llamaUrlEdit.setLayoutDirection(Qt.LeftToRight)
+        self.llamaUrlEdit.setPlaceholderText("http://127.0.0.1:8080")
+        tr_form.addRow("نشانی سرور llama.cpp:", self.llamaUrlEdit)
+
+        self.trDownloadBtn = QPushButton(
+            f"دانلود مدل Hy-MT3-1.8B Q4_K_M (حدود {HY_MT3['size_bytes'] / (1024 ** 3):.2f} گیگابایت)..."
+        )
+        self.trDownloadBtn.clicked.connect(self._download_hy_mt3)
+        tr_form.addRow("", self.trDownloadBtn)
+
+        self.trProgressBar = QProgressBar()
+        self.trProgressBar.setRange(0, 100)
+        self.trProgressBar.setVisible(False)
+        tr_form.addRow("", self.trProgressBar)
+
+        self.trStatusMsgLabel = QLabel("")
+        self.trStatusMsgLabel.setWordWrap(True)
+        set_role(self.trStatusMsgLabel, "hint")
+        tr_form.addRow("", self.trStatusMsgLabel)
+
+        tr_note = QLabel(
+            f"مدل: {HY_MT3['name']} — مخزن: {HY_MT3['model_page']}\n"
+            f"حجم: {HY_MT3['size_bytes']:,} بایت — مجوز: {HY_MT3['license']} — محدوده متن: {HY_MT3['num_ctx']} توکن\n"
+            "برنامه مدل را بدون اجازه شما دانلود نمی‌کند. دانلود از Hugging Face از طریق Ollama انجام می‌شود "
+            "و بعد از نصب، ترجمه کاملاً آفلاین است. اگر Ollama نبود، می‌توانید همان فایل GGUF را دستی دانلود "
+            "و با llama.cpp در پوشه data/models اجرا کنید:\n"
+            f"{llama_serve_command()}\n"
+            "فرمول‌ها، کدها، ارجاع‌ها و لینک‌ها پیش از ترجمه جای‌نگهدار می‌شوند و پس از ترجمه بازگردانده می‌شوند. "
+            "واژه‌نامه هر کتاب (فقط اصطلاحات موجود در بخش فعلی) به مدل داده می‌شود."
+        )
+        tr_note.setWordWrap(True)
+        tr_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        set_role(tr_note, "hint")
+        tr_form.addRow("", tr_note)
+        root.addWidget(tr_box)
+
         local_box = QGroupBox("موتور هوش مصنوعی")
         form = QFormLayout(local_box)
         self.providerCombo = QComboBox()
@@ -544,6 +606,122 @@ class SettingsDialog(QDialog):
         root.addWidget(cloud_box)
         root.addStretch(1)
         return page
+
+    def _refresh_translation_engine(self) -> None:
+        try:
+            status = self.ctx.translation_engine.status()
+        except Exception as exc:
+            self.trStatusLabel.setText(f"وضعیت موتور ترجمه قابل خواندن نیست: {exc}")
+            set_role(self.trStatusLabel, "error")
+            self.trDownloadBtn.setEnabled(False)
+            return
+        lines = [
+            f"{HY_MT3['name']} ({HY_MT3['quant']}) — وضعیت: {status['state_fa']}",
+            f"Ollama: {'متصل' if status['ollama_online'] else 'در دسترس نیست'} — "
+            f"مدل Hy-MT3 در Ollama: {'نصب است' if status['ollama_model'] else 'نصب نیست'}",
+            f"سرور llama.cpp: {'متصل' if status['llama_online'] else 'در دسترس نیست'} — "
+            f"فایل GGUF در data/models: {'موجود است' if status['gguf_present'] else 'موجود نیست'}",
+            f"پیام: {status['message']}",
+        ]
+        if status.get("last_error"):
+            lines.append(f"آخرین خطا: {status['last_error']}")
+        self.trStatusLabel.setText("\n".join(lines))
+        installed = bool(status["installed"])
+        can_download = (not installed) and bool(status["ollama_online"])
+        self.trDownloadBtn.setEnabled(can_download)
+        if installed:
+            self.trDownloadBtn.setToolTip("مدل Hy-MT3 از قبل نصب است.")
+        elif not status["ollama_online"]:
+            self.trDownloadBtn.setToolTip("برای دانلود، ابتدا Ollama را اجرا کنید (ollama serve).")
+        else:
+            self.trDownloadBtn.setToolTip("دانلود ۱٫۳۵ گیگابایت از Hugging Face فقط پس از تأیید شما")
+        if status["state"] == "failed":
+            set_role(self.trStatusLabel, "error")
+        elif installed:
+            set_role(self.trStatusLabel, "success")
+        else:
+            set_role(self.trStatusLabel, "hint")
+
+    def _set_translation_busy(self, busy: bool) -> None:
+        self.trProgressBar.setVisible(busy)
+        self.trDownloadBtn.setEnabled(not busy and self.trDownloadBtn.isEnabled())
+
+    def _download_hy_mt3(self) -> None:
+        status = self.ctx.translation_engine.status()
+        if status["installed"]:
+            QMessageBox.information(self, "Hy-MT3", "مدل Hy-MT3-1.8B از قبل نصب است.")
+            self._refresh_translation_engine()
+            return
+        details = (
+            f"مدل: {HY_MT3['name']} — کوآنت‌سازی: {HY_MT3['quant']}\n"
+            f"مخزن: {HY_MT3['model_page']}\n"
+            f"فایل: {HY_MT3['gguf_file']} ({HY_MT3['size_bytes']:,} بایت، حدود {status['size_gb']:.2f} گیگابایت)\n"
+            f"مجوز: {HY_MT3['license']}\n"
+            f"SHA-256 فایل: {HY_MT3['sha256']}\n\n"
+            "دانلود از طریق Ollama انجام می‌شود و مدل در حافظه محلی Ollama ذخیره می‌شود. "
+            "بعد از نصب، ترجمه آفلاین است. ادامه می‌دهید؟"
+        )
+        answer = QMessageBox.question(self, "دانلود مدل ترجمه Hy-MT3", details)
+        if answer != QMessageBox.Yes:
+            return
+        engine = self.ctx.translation_engine
+
+        def fn(worker):
+            engine.pull(
+                on_progress=lambda chunk: worker.progress.emit(chunk),
+                cancel_event=worker.cancel_event,
+            )
+            return True
+
+        def on_progress(chunk):
+            if not isinstance(chunk, dict):
+                return
+            status_text = str(chunk.get("status") or "").strip()
+            completed = int(chunk.get("completed") or 0)
+            total = int(chunk.get("total") or 0)
+            if total > 0:
+                percent = max(0, min(100, int(completed * 100 / total)))
+                self.trProgressBar.setValue(percent)
+                self.trStatusMsgLabel.setText(
+                    f"{status_text}: {completed / (1024 ** 2):.1f} از {total / (1024 ** 2):.1f} مگابایت ({percent}٪)"
+                )
+            elif status_text:
+                self.trStatusMsgLabel.setText(status_text)
+            set_role(self.trStatusMsgLabel, "hint")
+
+        def on_success(_result):
+            self._set_translation_busy(False)
+            self.trStatusMsgLabel.setText("مدل Hy-MT3-1.8B دانلود و نصب شد. ترجمه الان با Hy-MT3 انجام می‌شود.")
+            set_role(self.trStatusMsgLabel, "success")
+            self._refresh_translation_engine()
+            self._refresh_models()
+            self.host.apply_settings()
+            self.host.status_message("موتور ترجمه Hy-MT3-1.8B نصب شد.", 5000)
+
+        def on_error(message):
+            self._set_translation_busy(False)
+            self.trStatusMsgLabel.setText(f"دانلود مدل ناموفق بود: {message}")
+            set_role(self.trStatusMsgLabel, "error")
+            self._refresh_translation_engine()
+
+        def on_cancelled():
+            self._set_translation_busy(False)
+            self.trStatusMsgLabel.setText("دانلود لغو شد.")
+            set_role(self.trStatusMsgLabel, "hint")
+
+        self.trProgressBar.setValue(0)
+        self._set_translation_busy(True)
+        self.trStatusMsgLabel.setText("در حال شروع دانلود مدل Hy-MT3-1.8B از Hugging Face...")
+        set_role(self.trStatusMsgLabel, "hint")
+        worker = Worker(fn, self)
+        worker.progress.connect(on_progress)
+        worker.succeeded.connect(on_success)
+        worker.failed.connect(on_error)
+        worker.cancelled.connect(on_cancelled)
+        worker.set_cancel_hook(engine.abort)
+        worker.finished.connect(lambda: self._workers.remove(worker) if worker in self._workers else None)
+        self._workers.append(worker)
+        worker.start()
 
     def _cloud_toggled(self, checked: bool) -> None:
         if checked:
@@ -941,6 +1119,13 @@ class SettingsDialog(QDialog):
         self.exportEdit.setText(s.export_dir())
         index = self.providerCombo.findData(s.get("ai_provider"))
         self.providerCombo.setCurrentIndex(max(0, index))
+        index = self.trModeCombo.findData(s.get("translation_engine") or "auto")
+        self.trModeCombo.setCurrentIndex(max(0, index))
+        index = self.trStyleCombo.findData(s.get("translation_style") or "scientific")
+        self.trStyleCombo.setCurrentIndex(max(0, index))
+        index = self.trBackendCombo.findData(s.get("translation_backend") or "auto")
+        self.trBackendCombo.setCurrentIndex(max(0, index))
+        self.llamaUrlEdit.setText(str(s.get("llama_cpp_url") or "http://127.0.0.1:8080"))
         self.ollamaHostEdit.setText(str(s.get("ollama_host") or "http://127.0.0.1:11434"))
         self.timeoutSpin.setValue(int(s.get("ai_timeout") or 300))
         self.autoDictCheck.setChecked(bool(s.get("auto_ai_dictionary")))
@@ -978,6 +1163,10 @@ class SettingsDialog(QDialog):
         s.set("ai_provider", self.providerCombo.currentData() or "ollama")
         s.set("ollama_host", host_value)
         s.set("default_model", self.modelCombo.currentData() or "")
+        s.set("translation_engine", self.trModeCombo.currentData() or "auto")
+        s.set("translation_style", self.trStyleCombo.currentData() or "scientific")
+        s.set("translation_backend", self.trBackendCombo.currentData() or "auto")
+        s.set("llama_cpp_url", self.llamaUrlEdit.text().strip() or "http://127.0.0.1:8080")
         s.set("ai_timeout", int(self.timeoutSpin.value()))
         s.set("auto_ai_dictionary", bool(self.autoDictCheck.isChecked()))
         s.set("cloud_enabled", bool(self.cloudEnabledCheck.isChecked()))
@@ -1045,6 +1234,12 @@ class BatchTranslationDialog(QDialog):
         set_role(intro, "hint")
         root.addWidget(intro)
 
+        self.engineLabel = QLabel("")
+        self.engineLabel.setWordWrap(True)
+        set_role(self.engineLabel, "hint")
+        root.addWidget(self.engineLabel)
+        self._refresh_engine_label()
+
         range_row = QHBoxLayout()
         range_row.addWidget(QLabel("از صفحه:"))
         self.fromSpin = QSpinBox()
@@ -1098,6 +1293,16 @@ class BatchTranslationDialog(QDialog):
         self.closeBtn.clicked.connect(self.reject)
         close_row.addWidget(self.closeBtn)
         root.addLayout(close_row)
+
+    def _refresh_engine_label(self) -> None:
+        engine = getattr(self.ctx, "translation_engine", None)
+        if engine is None:
+            self.engineLabel.setText("")
+            return
+        try:
+            self.engineLabel.setText(engine.describe())
+        except Exception as exc:
+            self.engineLabel.setText(f"وضعیت موتور ترجمه قابل خواندن نیست: {exc}")
 
     def _estimate(self) -> None:
         if self.doc is None:
@@ -1209,6 +1414,7 @@ class BatchTranslationDialog(QDialog):
             self.batch_finished.emit(True)
 
         self._set_busy(True)
+        self._refresh_engine_label()
         self.log.clear()
         self.log.appendPlainText(f"شروع پردازش {start} تا {end} — {total} قطعه")
         self.summaryLabel.setText("در حال پردازش... (حداکثر یک درخواست در هر لحظه به مدل محلی)")

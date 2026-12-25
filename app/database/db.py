@@ -199,6 +199,39 @@ CREATE INDEX idx_user_translations_book ON user_translations(book_id);
 CREATE INDEX idx_dictionary_history_word ON dictionary_history(word);
 """,
     ),
+    (
+        2,
+        """
+-- واژه‌نامه سه‌لایه: Global < Domain < Document
+ALTER TABLE glossary_terms ADD COLUMN domain TEXT;
+ALTER TABLE books ADD COLUMN domain TEXT;
+
+CREATE TABLE domain_glossary (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL,
+    english_term TEXT NOT NULL,
+    persian_equivalent TEXT,
+    definition TEXT,
+    user_notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(domain, english_term)
+);
+
+CREATE TABLE global_glossary (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    english_term TEXT NOT NULL UNIQUE,
+    persian_equivalent TEXT,
+    definition TEXT,
+    domain TEXT,
+    user_notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX idx_domain_glossary_domain ON domain_glossary(domain);
+""",
+    ),
 ]
 
 

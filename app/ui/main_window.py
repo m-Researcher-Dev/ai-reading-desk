@@ -333,6 +333,10 @@ class MainWindow(QMainWindow):
         if app is not None:
             apply_theme(app, str(self.ctx.settings.get("theme") or "light"), int(self.ctx.settings.get("font_size") or 13))
         self.refresh_ai_status()
+        try:
+            self.panel.translation_tab.refresh_engine_status()
+        except Exception:
+            pass
         if not initial:
             self.status_message("تنظیمات ذخیره شد.", 4000)
 
@@ -369,6 +373,10 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self, self)
         dialog.exec()
         self.refresh_ai_status()
+        try:
+            self.panel.translation_tab.refresh_engine_status()
+        except Exception:
+            pass
 
     def after_dictionary_changed(self) -> None:
         self.status_message("فهرست دیکشنری‌ها به‌روزرسانی شد.", 3000)

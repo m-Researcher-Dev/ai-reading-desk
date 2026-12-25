@@ -49,6 +49,57 @@ class OllamaProvider:
         models = data.get("models") or []
         return [m for m in models if isinstance(m, dict)]
 
+    def pull(
+        self,
+        model: str,
+        *,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        """دانلود مدل از رجیستری (Hugging Face یا کتابخانه Ollama). فقط با درخواست کاربر صدا زده می‌شود."""
+        request = urllib.request.Request(
+            self.host + "/api/pull",
+            data=json.dumps({"model": model, "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError()
+                    raw = response.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except ValueError:
+                        continue
+                    if "error" in chunk:
+                        raise AIError(f"خطای Ollama در دانلود مدل: {chunk['error']}")
+                    if on_progress is not None:
+                        try:
+                            on_progress(chunk)
+                        except Exception:
+                            pass
+                    if str(chunk.get("status") or "").lower() == "success":
+                        return
+        except CancelledError:
+            raise
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            raise AIError(f"Ollama خطای HTTP {exc.code} در دانلود مدل داد: {detail}") from exc
+        except (urllib.error.URLError, socket.timeout, OSError) as exc:
+            raise AIError("ارتباط با Ollama هنگام دانلود مدل قطع شد.") from exc
+
     # ------------------------------------------------------------- generation
     def abort(self) -> None:
         with self._lock:
@@ -74,16 +125,20 @@ class OllamaProvider:
         num_ctx: int = 8192,
         json_mode: bool = False,
         think: bool | None = None,
+        options: dict[str, Any] | None = None,
         timeout: float = 300.0,
         cancel_event: threading.Event | None = None,
         on_token: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """درخواست Chat به صورت Streaming تا امکان لغو و نمایش وضعیت وجود داشته باشد."""
+        merged_options: dict[str, Any] = {"temperature": temperature, "num_ctx": num_ctx}
+        if options:
+            merged_options.update({k: v for k, v in options.items() if v is not None})
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": temperature, "num_ctx": num_ctx},
+            "options": merged_options,
         }
         if json_mode:
             body["format"] = "json"

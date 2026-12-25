@@ -9,9 +9,11 @@ from app.database.repositories import Repository
 from app.dictionary.service import DictionaryManager
 from app.learning.glossary import GlossaryService
 from app.learning.review import ReviewService
+from app.learning.termbase import TermBase
 from app.notes.exporter import ObsidianExporter
 from app.notes.service import NotesService
 from app.settings.settings import Settings
+from app.translation.engine import TranslationEngine
 from app.translation.service import TranslationService
 
 from . import paths
@@ -36,8 +38,17 @@ class AppContext:
         if export_dir is not None:
             self.settings.set("export_dir", str(export_dir))
         self.ai = AIManager(self.settings, self.repo)
+        self.translation_engine = TranslationEngine(self.settings)
+        self.ai.translation_engine = self.translation_engine
         self.dictionary = DictionaryManager(self.repo, self.dict_dir)
-        self.translations = TranslationService(self.ai, self.repo, self.settings)
+        self.termbase = TermBase(self.repo, self.settings)
+        try:
+            self.termbase.seed_defaults()
+        except Exception:
+            pass
+        self.translations = TranslationService(
+            self.ai, self.repo, self.settings, engine=self.translation_engine
+        )
         self.reviews = ReviewService(self.ai, self.repo, self.settings)
         self.glossary = GlossaryService(self.repo)
         self.notes = NotesService(self.repo)

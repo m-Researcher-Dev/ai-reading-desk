@@ -14,6 +14,7 @@ data/app.db
 data/app.db-*
 data/logs/
 data/tts/
+data/models/
 exports/*
 !exports/.gitkeep
 

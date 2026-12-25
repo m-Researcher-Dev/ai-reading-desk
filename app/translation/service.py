@@ -10,7 +10,14 @@ from app.ai_engine.manager import AIManager
 from app.ai_engine.ollama import AIError, CancelledError
 from app.ai_engine.prompts import extract_json
 from app.database.repositories import Repository
+from app.learning.termbase import TermBase, filter_relevant
 from app.settings.settings import Settings
+
+from .engine import (
+    HY_MT3,
+    EngineUnavailableError,
+    relevant_glossary,
+)
 
 
 def _str(value: Any) -> str:
@@ -89,10 +96,124 @@ def split_text_into_chunks(text: str, max_chars: int = 1800) -> list[str]:
 
 
 class TranslationService:
-    def __init__(self, ai: AIManager, repo: Repository, settings: Settings):
+    def __init__(self, ai: AIManager, repo: Repository, settings: Settings, engine=None):
         self.ai = ai
         self.repo = repo
         self.settings = settings
+        # موتور مستقل ترجمه (Hy-MT3). اگر None باشد، همه ترجمه‌ها با مدل عمومی انجام می‌شود.
+        self.engine = engine
+        # واژه‌نامه سه‌لایه: Global < Domain < Document
+        self.termbase = TermBase(repo, settings)
+
+    def engine_status(self) -> dict[str, Any] | None:
+        if self.engine is None:
+            return None
+        try:
+            return self.engine.status()
+        except Exception:
+            return None
+
+    def _provider_kind(self) -> str:
+        getter = getattr(self.ai, "provider_name", None)
+        try:
+            return str(getter()) if callable(getter) else "ollama"
+        except Exception:
+            return "ollama"
+
+    def _translate_with_engine(
+        self,
+        source: str,
+        *,
+        glossary: dict[str, str] | None,
+        cancel_event: threading.Event | None,
+        use_cache: bool,
+    ) -> dict[str, Any]:
+        style = str(self.settings.get("translation_style") or "scientific")
+        target = str(self.settings.get("translation_target_lang") or "Persian")
+        status = self.engine.status()
+        backend = status.get("backend") or "ollama"
+        model_name = str(status.get("model") or HY_MT3["ollama_model"])
+        # تطبیق واژه‌نامه روی متن بدون کد/فرمول/لینک انجام می‌شود
+        from .protect import visible_text
+
+        relevant = relevant_glossary(glossary, visible_text(source))
+        payload = {
+            "text": source,
+            "glossary": relevant,
+            "style": style,
+            "target_lang": target,
+            "engine": HY_MT3["id"],
+        }
+        snapshot = {
+            "style": style,
+            "target": target,
+            "num_ctx": int(self.settings.get("num_ctx") or HY_MT3["num_ctx"]),
+            "options": HY_MT3["options"],
+        }
+        key = None
+        if use_cache and hasattr(self.ai, "cache_key"):
+            key = self.ai.cache_key("translate", payload, model_name, backend, snapshot)
+            cached = self.repo.cache_get(key)
+            if cached and cached.get("result"):
+                raw = str(cached["result"])
+                try:
+                    stored = json.loads(raw)
+                    translation = _str(stored.get("translation")) if isinstance(stored, dict) else raw
+                    missing = stored.get("missing_protected") or [] if isinstance(stored, dict) else []
+                    terms = stored.get("terms") or [] if isinstance(stored, dict) else []
+                except ValueError:
+                    translation, missing, terms = raw, [], []
+                return {
+                    "translation": translation,
+                    "terms": terms,
+                    "notes": "",
+                    "source_text": source,
+                    "model": str(cached.get("model") or model_name),
+                    "cached": True,
+                    "provider": backend,
+                    "engine": "hy-mt3",
+                    "style": style,
+                    "glossary_used": len(relevant),
+                    "missing_protected": missing,
+                }
+        data = self.engine.translate(
+            source,
+            style=style,
+            glossary=relevant,
+            target_lang=target,
+            cancel_event=cancel_event,
+        )
+        used_terms = [
+            {"english": english, "persian": persian, "note": "واژه‌نامه"}
+            for english, persian in relevant.items()
+        ]
+        parsed: dict[str, Any] = {
+            "translation": _str(data.get("translation")),
+            "terms": used_terms,
+            "notes": _str(data.get("notes")),
+            "source_text": source,
+            "model": data.get("model") or model_name,
+            "cached": False,
+            "provider": data.get("backend") or backend,
+            "engine": "hy-mt3",
+            "style": style,
+            "glossary_used": len(relevant),
+            "missing_protected": data.get("missing_protected") or [],
+        }
+        if key is not None:
+            try:
+                stored_text = json.dumps(
+                    {
+                        "translation": parsed["translation"],
+                        "terms": parsed["terms"],
+                        "missing_protected": parsed["missing_protected"],
+                    },
+                    ensure_ascii=False,
+                )
+                self.repo.cache_put(key, "translate", parsed["model"], stored_text)
+            except Exception:
+                pass
+        return parsed
 
     def translate_text(
         self,
@@ -107,6 +228,23 @@ class TranslationService:
         source = (text or "").strip()
         if not source:
             raise ValueError("متنی برای ترجمه انتخاب نشده است.")
+        mode = str(self.settings.get("translation_engine") or "auto")
+        engine_data: dict[str, Any] | None = None
+        if self.engine is not None and mode in ("auto", "hy-mt3") and self._provider_kind() != "cloud":
+            try:
+                engine_data = self._translate_with_engine(
+                    source,
+                    glossary=glossary,
+                    cancel_event=cancel_event,
+                    use_cache=use_cache,
+                )
+            except EngineUnavailableError as exc:
+                if mode == "hy-mt3":
+                    raise AIError(str(exc)) from exc
+                # حالت خودکار: اگر Hy-MT3 نصب نباشد، مدل عمومی Ollama استفاده می‌شود.
+                engine_data = None
+        if engine_data is not None:
+            return engine_data
         result = self.ai.run(
             "translate",
             {"text": source, "glossary": glossary or {}},
@@ -122,6 +260,7 @@ class TranslationService:
                 "model": result.model,
                 "cached": result.cached,
                 "provider": result.provider,
+                "engine": "general",
             }
         )
         return parsed
@@ -136,7 +275,9 @@ class TranslationService:
         model: str | None = None,
         allow_cloud: bool = False,
     ) -> dict[str, Any]:
-        glossary = self.repo.glossary_map(book_id)
+        # واژه‌نامه مؤثر سه‌لایه (Document > Domain > Global). فیلتر «فقط اصطلاحات همان متن»
+        # در مسیر موتور Hy-MT3 انجام می‌شود؛ مسیر مدل عمومی واژه‌نامه کامل را می‌گیرد.
+        glossary = self.termbase.resolve(book_id)
         data = self.translate_text(
             text,
             glossary=glossary,
@@ -144,7 +285,7 @@ class TranslationService:
             model=model,
             allow_cloud=allow_cloud,
         )
-        data["glossary_used"] = len(glossary)
+        data.setdefault("glossary_used", len(filter_relevant(glossary, text)))
         data["book_id"] = book_id
         data["page_number"] = page_number
         return data

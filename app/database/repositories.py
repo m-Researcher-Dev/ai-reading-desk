@@ -16,11 +16,13 @@ GLOSSARY_FIELDS = (
     "part_of_speech",
     "example",
     "context",
-    "page_number",
+        "page_number",
     "learning_status",
     "user_notes",
+    "domain",
 )
 
+TERM_LAYER_FIELDS = ("english_term", "persian_equivalent", "definition", "user_notes", "domain")
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -281,9 +283,9 @@ class Repository:
             cur = self.db.conn.execute(
                 """
                 INSERT INTO glossary_terms(book_id, english_term, lemma, persian_equivalent, definition,
-                    ipa, part_of_speech, example, context, page_number, learning_status, user_notes)
+                    ipa, part_of_speech, example, context, page_number, learning_status, user_notes, domain)
                 VALUES(:book_id, :english_term, :lemma, :persian_equivalent, :definition, :ipa,
-                    :part_of_speech, :example, :context, :page_number, :learning_status, :user_notes)
+                    :part_of_speech, :example, :context, :page_number, :learning_status, :user_notes, :domain)
                 ON CONFLICT(book_id, english_term) DO UPDATE SET
                     lemma = COALESCE(excluded.lemma, glossary_terms.lemma),
                     persian_equivalent = COALESCE(excluded.persian_equivalent, glossary_terms.persian_equivalent),
@@ -293,6 +295,7 @@ class Repository:
                     example = COALESCE(excluded.example, glossary_terms.example),
                     context = COALESCE(excluded.context, glossary_terms.context),
                     page_number = COALESCE(excluded.page_number, glossary_terms.page_number),
+                    domain = COALESCE(excluded.domain, glossary_terms.domain),
                     updated_at = excluded.updated_at
                 """,
                 {"book_id": book_id, **data, "updated_at": _now()},
@@ -336,7 +339,7 @@ class Repository:
             "status": "CASE learning_status WHEN 'new' THEN 0 WHEN 'learning' THEN 1 ELSE 2 END, lower(english_term)",
             "page": "COALESCE(page_number, 999999), lower(english_term)",
         }.get(sort, "lower(english_term)")
-        sql = f"SELECT * FROM glossary_terms WHERE book_id = ?"
+        sql = "SELECT * FROM glossary_terms WHERE book_id = ?"
         params: list[Any] = [book_id]
         if search.strip():
             sql += " AND (lower(english_term) LIKE ? OR lower(COALESCE(persian_equivalent,'')) LIKE ? OR lower(COALESCE(definition,'')) LIKE ?)"
@@ -355,6 +358,163 @@ class Repository:
             (book_id, limit),
         ).fetchall()
         return {r["english_term"]: r["persian_equivalent"] for r in rows}
+
+    def set_book_domain(self, book_id: int, domain: str | None) -> None:
+        with self.db.conn:
+            self.db.conn.execute(
+                "UPDATE books SET domain = ? WHERE id = ?", (domain or None, book_id)
+            )
+
+    # ------------------------------------------------- glossary layers (v2)
+    def _layer_upsert(
+        self,
+        table: str,
+        conflict_keys: tuple[str, ...],
+        key_values: dict[str, Any],
+        english_term: str,
+        fields: dict[str, Any],
+    ) -> int:
+        existing = self.db.conn.execute(
+            f"SELECT id FROM {table} WHERE " + " AND ".join(f"{k} = :{k}" for k in conflict_keys),
+            {**key_values, "english_term": english_term},
+        ).fetchone()
+        if existing is not None:
+            updates = {k: fields.get(k) for k in TERM_LAYER_FIELDS if k != "english_term"}
+            if any(v is not None for v in updates.values()):
+                assignments = ", ".join(f"{k} = COALESCE(:{k}, {k})" for k in updates)
+                with self.db.conn:
+                    self.db.conn.execute(
+                        f"UPDATE {table} SET {assignments}, updated_at = :updated_at WHERE id = :id",
+                        {**updates, "updated_at": _now(), "id": int(existing["id"])},
+                    )
+            return int(existing["id"])
+        data = {k: fields.get(k) for k in TERM_LAYER_FIELDS}
+        data["english_term"] = english_term
+        columns = [*key_values.keys(), *TERM_LAYER_FIELDS, "created_at", "updated_at"]
+        values = {**data, **key_values, "created_at": _now(), "updated_at": _now()}
+        with self.db.conn:
+            cur = self.db.conn.execute(
+                f"INSERT INTO {table}({', '.join(columns)}) VALUES({', '.join(':' + c for c in columns)})",
+                values,
+            )
+            return int(cur.lastrowid or 0)
+
+    def _layer_update(self, table: str, term_id: int, **fields: Any) -> None:
+        updates = {k: v for k, v in fields.items() if k in TERM_LAYER_FIELDS}
+        if not updates:
+            return
+        updates["updated_at"] = _now()
+        assignments = ", ".join(f"{k} = :{k}" for k in updates)
+        with self.db.conn:
+            self.db.conn.execute(
+                f"UPDATE {table} SET {assignments} WHERE id = :id", {**updates, "id": term_id}
+            )
+
+    def _layer_list(
+        self, table: str, where: str = "", params: tuple[Any, ...] = (), search: str = ""
+    ) -> list[dict[str, Any]]:
+        sql = f"SELECT * FROM {table}"
+        clauses: list[str] = []
+        if where:
+            clauses.append(where)
+        query_params: list[Any] = list(params)
+        if search.strip():
+            like = f"%{search.strip().lower()}%"
+            clauses.append(
+                "(lower(english_term) LIKE ? OR lower(COALESCE(persian_equivalent,'')) LIKE ? "
+                "OR lower(COALESCE(definition,'')) LIKE ?)"
+            )
+            query_params += [like, like, like]
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY lower(english_term)"
+        return [dict(r) for r in self.db.conn.execute(sql, query_params).fetchall()]
+
+    def add_global_term(self, english_term: str, **fields: Any) -> int:
+        return self._layer_upsert("global_glossary", ("english_term",), {}, english_term, fields)
+
+    def update_global_term(self, term_id: int, **fields: Any) -> None:
+        self._layer_update("global_glossary", term_id, **fields)
+
+    def delete_global_term(self, term_id: int) -> None:
+        with self.db.conn:
+            self.db.conn.execute("DELETE FROM global_glossary WHERE id = ?", (term_id,))
+
+    def list_global_terms(self, search: str = "") -> list[dict[str, Any]]:
+        return self._layer_list("global_glossary", search=search)
+
+    def add_domain_term(self, domain: str, english_term: str, **fields: Any) -> int:
+        return self._layer_upsert(
+            "domain_glossary", ("domain", "english_term"), {"domain": domain}, english_term, fields
+        )
+
+    def update_domain_term(self, term_id: int, **fields: Any) -> None:
+        self._layer_update("domain_glossary", term_id, **fields)
+
+    def delete_domain_term(self, term_id: int) -> None:
+        with self.db.conn:
+            self.db.conn.execute("DELETE FROM domain_glossary WHERE id = ?", (term_id,))
+
+    def list_domain_terms(self, domain: str | None = None, search: str = "") -> list[dict[str, Any]]:
+        if domain:
+            return self._layer_list("domain_glossary", "domain = ?", (domain,), search)
+        return self._layer_list("domain_glossary", search=search)
+
+    def get_domain_term(self, term_id: int) -> dict[str, Any] | None:
+        return _row(
+            self.db.conn.execute("SELECT * FROM domain_glossary WHERE id = ?", (term_id,)).fetchone()
+        )
+
+    def get_global_term(self, term_id: int) -> dict[str, Any] | None:
+        return _row(
+            self.db.conn.execute("SELECT * FROM global_glossary WHERE id = ?", (term_id,)).fetchone()
+        )
+
+    def _layer_map(self, sql: str, params: tuple[Any, ...]) -> list[tuple[str, str]]:
+        rows = self.db.conn.execute(sql, params).fetchall()
+        return [
+            (str(r["english_term"]).strip(), str(r["persian_equivalent"]).strip())
+            for r in rows
+            if (r["persian_equivalent"] or "").strip() and (r["english_term"] or "").strip()
+        ]
+
+    def layered_glossary_map(self, book_id: int | None, domain: str | None = None) -> dict[str, str]:
+        """واژه‌نامه مؤثر با اولویت Document > Domain > Global. کلیدها از نظر حروف بزرگ/کوچک یکسان‌اند."""
+        layers: list[list[tuple[str, str]]] = []
+        layers.append(
+            self._layer_map(
+                "SELECT english_term, persian_equivalent FROM global_glossary ORDER BY lower(english_term)",
+                (),
+            )
+        )
+        effective_domain = domain
+        if book_id is not None and not effective_domain:
+            book = self.db.conn.execute("SELECT domain FROM books WHERE id = ?", (book_id,)).fetchone()
+            effective_domain = (book["domain"] if book is not None else None) or None
+        if effective_domain:
+            layers.append(
+                self._layer_map(
+                    "SELECT english_term, persian_equivalent FROM domain_glossary WHERE domain = ? ORDER BY lower(english_term)",
+                    (effective_domain,),
+                )
+            )
+        if book_id is not None:
+            layers.append(
+                self._layer_map(
+                    "SELECT english_term, persian_equivalent FROM glossary_terms WHERE book_id = ? ORDER BY updated_at DESC",
+                    (book_id,),
+                )
+            )
+        resolved: dict[str, str] = {}
+        display: dict[str, str] = {}
+        layer_names = ("global", "domain", "document")
+        for layer_name, layer in zip(layer_names, layers):
+            del layer_name  # ترتیب لایه‌ها همان اولویت است: بعدی روی قبلی را می‌نویسد
+            for english, persian in layer:
+                key = english.lower()
+                resolved[key] = persian
+                display[key] = english
+        return {display[key]: value for key, value in resolved.items()}
 
     def add_vocabulary_review(self, term_id: int, result: str = "ok") -> None:
         with self.db.conn:

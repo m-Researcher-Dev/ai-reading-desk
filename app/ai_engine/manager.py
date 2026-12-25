@@ -59,6 +59,8 @@ class AIManager:
         self._ollama: OllamaProvider | None = None
         self._ollama_host = ""
         self._current_provider: Any = None
+        # موتور مستقل ترجمه (Hy-MT3)؛ در صورت وجود، لغو درخواست آن هم انجام می‌شود.
+        self.translation_engine: Any = None
 
     # --------------------------------------------------------------- provider
     def ollama(self) -> OllamaProvider:
@@ -110,6 +112,9 @@ class AIManager:
         provider = self._current_provider
         if provider is not None and hasattr(provider, "abort"):
             provider.abort()
+        engine = self.translation_engine
+        if engine is not None and hasattr(engine, "abort"):
+            engine.abort()
 
     # -------------------------------------------------------------------- run
     def cache_key(
