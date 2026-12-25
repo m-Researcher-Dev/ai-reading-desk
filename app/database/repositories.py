@@ -852,6 +852,138 @@ class Repository:
         ).fetchone()
         return {"requests": int(row["c"]), "prompt_chars": int(row["p"]), "response_chars": int(row["r"])}
 
+    # ------------------------------------------------------------ processing center
+    def create_processing_job(
+        self,
+        book_id: int,
+        source_file: str | None,
+        page_start: int,
+        page_end: int,
+        pages: list[int],
+        *,
+        model: str | None = None,
+        output_dir: str | None = None,
+        job_kind: str = "batch_translate",
+    ) -> int:
+        now = _now()
+        with self.db.conn:
+            cur = self.db.conn.execute(
+                """
+                INSERT INTO processing_jobs(book_id, source_file, page_start, page_end, job_kind,
+                                            status, model, output_dir, created_at)
+                VALUES(?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                """,
+                (book_id, source_file, page_start, page_end, job_kind, model, output_dir, now),
+            )
+            job_id = int(cur.lastrowid)
+            self.db.conn.executemany(
+                "INSERT OR IGNORE INTO processing_job_pages(job_id, page_number, status, updated_at) VALUES(?, ?, 'queued', ?)",
+                [(job_id, int(p), now) for p in pages],
+            )
+        return job_id
+
+    def update_processing_job(self, job_id: int, **fields: Any) -> None:
+        allowed = {"status", "started_at", "finished_at", "error", "model", "output_dir", "page_start", "page_end"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        assignments = ", ".join(f"{k} = :{k}" for k in updates)
+        with self.db.conn:
+            self.db.conn.execute(
+                f"UPDATE processing_jobs SET {assignments} WHERE id = :id", {**updates, "id": job_id}
+            )
+
+    def set_job_page_status(self, job_id: int, page_number: int, status: str, **fields: Any) -> None:
+        allowed = {"chunks_total", "chunks_done", "chunks_failed", "translation_count", "error"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates["status"] = status
+        updates["updated_at"] = _now()
+        assignments = ", ".join(f"{k} = :{k}" for k in updates)
+        with self.db.conn:
+            cur = self.db.conn.execute(
+                f"UPDATE processing_job_pages SET {assignments} WHERE job_id = :job_id AND page_number = :page_number",
+                {**updates, "job_id": job_id, "page_number": int(page_number)},
+            )
+            if cur.rowcount == 0:
+                self.db.conn.execute(
+                    "INSERT INTO processing_job_pages(job_id, page_number, status, updated_at) VALUES(?, ?, ?, ?)",
+                    (job_id, int(page_number), status, updates["updated_at"]),
+                )
+
+    def _job_select(self) -> str:
+        return """
+            SELECT j.*, b.title AS book_title, b.file_path AS book_path,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id) AS pages_total,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id AND p.status = 'completed') AS pages_completed,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id AND p.status = 'skipped') AS pages_skipped,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id AND p.status = 'failed') AS pages_failed,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id AND p.status IN ('pending', 'queued')) AS pages_pending,
+                   (SELECT COUNT(*) FROM processing_job_pages p WHERE p.job_id = j.id AND p.status = 'processing') AS pages_processing,
+                   (SELECT COALESCE(SUM(p.chunks_total), 0) FROM processing_job_pages p WHERE p.job_id = j.id) AS chunks_total,
+                   (SELECT COALESCE(SUM(p.chunks_done), 0) FROM processing_job_pages p WHERE p.job_id = j.id) AS chunks_done,
+                   (SELECT COALESCE(SUM(p.chunks_failed), 0) FROM processing_job_pages p WHERE p.job_id = j.id) AS chunks_failed
+            FROM processing_jobs j
+            JOIN books b ON b.id = j.book_id
+        """
+
+    def get_processing_job(self, job_id: int) -> dict[str, Any] | None:
+        row = self.db.conn.execute(self._job_select() + " WHERE j.id = ?", (int(job_id),)).fetchone()
+        return _row(row)
+
+    def list_processing_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.db.conn.execute(
+            self._job_select() + " ORDER BY j.id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_job_pages(self, job_id: int) -> list[dict[str, Any]]:
+        rows = self.db.conn.execute(
+            "SELECT * FROM processing_job_pages WHERE job_id = ? ORDER BY page_number", (int(job_id),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def recover_interrupted_jobs(self) -> int:
+        """پس از بسته‌شدن ناگهانی برنامه: کارهای در حال اجرا را «متوقف‌شده» و صفحه جاری را «در انتظار» می‌کند."""
+        now = _now()
+        with self.db.conn:
+            cur = self.db.conn.execute(
+                "UPDATE processing_jobs SET status = 'interrupted', finished_at = ? "
+                "WHERE status IN ('running', 'queued')",
+                (now,),
+            )
+            self.db.conn.execute(
+                "UPDATE processing_job_pages SET status = 'pending', updated_at = ? "
+                "WHERE status IN ('processing', 'queued') AND job_id IN "
+                "(SELECT id FROM processing_jobs WHERE status = 'interrupted')",
+                (now,),
+            )
+            return int(cur.rowcount or 0)
+
+    def latest_job_page_statuses(self, book_id: int) -> dict[int, str]:
+        """وضعیت صفحات در جدیدترین عملیات پردازش این کتاب (برای نمایش در Reader)."""
+        row = self.db.conn.execute(
+            "SELECT id FROM processing_jobs WHERE book_id = ? ORDER BY id DESC LIMIT 1", (int(book_id),)
+        ).fetchone()
+        if not row:
+            return {}
+        rows = self.db.conn.execute(
+            "SELECT page_number, status FROM processing_job_pages WHERE job_id = ?", (int(row["id"]),)
+        ).fetchall()
+        return {int(r["page_number"]): str(r["status"]) for r in rows}
+
+    def list_all_translations(self, limit: int = 200, book_id: int | None = None) -> list[dict[str, Any]]:
+        sql = """
+            SELECT t.*, b.title AS book_title FROM translations t
+            JOIN books b ON b.id = t.book_id
+        """
+        params: list[Any] = []
+        if book_id is not None:
+            sql += " WHERE t.book_id = ?"
+            params.append(int(book_id))
+        sql += " ORDER BY t.id DESC LIMIT ?"
+        params.append(int(limit))
+        return [dict(r) for r in self.db.conn.execute(sql, params).fetchall()]
+
     # ----------------------------------------------------------------- dashboard
     def dashboard_summary(self) -> dict[str, Any]:
         conn = self.db.conn

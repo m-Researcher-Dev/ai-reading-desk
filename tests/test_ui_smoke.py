@@ -418,3 +418,76 @@ def test_dark_theme_and_rtl(window, qapp, tmp_path):
     window.apply_settings()
     qapp.processEvents()
     assert qapp.layoutDirection() == Qt.RightToLeft
+
+
+def test_processing_center_navigation_and_three_themes(window, qapp, tmp_path):
+    from app.ui.processing import PageStatusDialog
+
+    pdf = make_english_pdf(tmp_path / "proc.pdf")
+    window.open_book_path(str(pdf))
+    qapp.processEvents()
+    book_id = int(window.book["id"])
+    job_id = window.ctx.repo.create_processing_job(
+        book_id, str(pdf), 1, 2, [1, 2], model="hy-mt3:1.8b-q4_k_m"
+    )
+    window.ctx.repo.set_job_page_status(job_id, 1, "completed", chunks_total=2, chunks_done=2, translation_count=2)
+    window.ctx.repo.set_job_page_status(job_id, 2, "failed", chunks_total=1, chunks_failed=1, error="خطا آزمایشی")
+    window.ctx.repo.update_processing_job(job_id, status="failed", error="1 قطعه ناموفق")
+    window.ctx.repo.add_translation(book_id, 1, "Source text", "متن ترجمه‌شده", scope="batch", model="hy-mt3")
+
+    # مرکز پردازش
+    window.show_processing_center(job_id)
+    qapp.processEvents()
+    center = window.processingCenter
+    assert window.stack.currentIndex() == 3
+    assert center.jobsTable.rowCount() >= 1
+    assert center.pagesTable.rowCount() == 2
+    assert center.selected_job_id() == job_id
+    assert center.jobsTable.item(0, 3).text() == "دارای خطا"
+    center.pagesTable.setCurrentCell(1, 0)
+    qapp.processEvents()
+    assert center.selected_page() == 2
+    assert "خطا آزمایشی" in center.pagesTable.item(1, 5).text()
+
+    # باز کردن صفحه ناموفق در Reader از مرکز پردازش
+    window.open_book_page(book_id, 2)
+    qapp.processEvents()
+    assert window.stack.currentIndex() == 1
+    assert window.view.page_number == 2
+    assert window.pageStatusLabel.text() == "ناموفق"
+
+    # دیالوگ وضعیت صفحات در Reader
+    dialog = PageStatusDialog(window.ctx.repo, book_id, 2, 2, window)
+    assert dialog.table.rowCount() == 2
+    assert dialog.table.item(0, 1).text() == "تکمیل‌شده"
+    assert dialog.table.item(1, 1).text() == "ناموفق"
+    dialog.close()
+
+    # تاریخچه ترجمه
+    window.show_history()
+    qapp.processEvents()
+    assert window.stack.currentIndex() == 4
+    assert window.history.table.rowCount() == 1
+    assert "متن ترجمه‌شده" in window.history.translationView.toPlainText()
+
+    # کتابخانه من و واژه‌نامه
+    window.show_library()
+    qapp.processEvents()
+    assert window.stack.currentIndex() == 2
+    assert window.library.table.rowCount() >= 1
+    window.open_glossary()
+    qapp.processEvents()
+    assert window.stack.currentIndex() == 1
+    assert window.panel.tabs.currentIndex() == 4
+
+    # هر سه سبک ظاهری
+    for theme in ("light", "dark", "warm"):
+        window.ctx.settings.set("theme", theme)
+        window.apply_settings()
+        qapp.processEvents()
+        assert window.ctx.settings.get("theme") == theme
+        assert qapp.styleSheet()
+    window.toggle_theme()
+    qapp.processEvents()
+    assert window.ctx.settings.get("theme") == "light"
+    assert qapp.layoutDirection() == Qt.RightToLeft

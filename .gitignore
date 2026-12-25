@@ -22,3 +22,6 @@ exports/*
 data/dictionaries/*.zip
 data/dictionaries/*.part
 data/dictionaries/*.tmp
+
+# Design skill prototypes (temporary)
+design-mockups/

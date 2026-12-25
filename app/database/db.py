@@ -232,6 +232,44 @@ CREATE TABLE global_glossary (
 CREATE INDEX idx_domain_glossary_domain ON domain_glossary(domain);
 """,
     ),
+    (
+        3,
+        """
+-- مرکز پردازش: هر عملیات دسته‌ای و وضعیت تک‌تک صفحات آن
+CREATE TABLE processing_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    source_file TEXT,
+    page_start INTEGER NOT NULL,
+    page_end INTEGER NOT NULL,
+    job_kind TEXT NOT NULL DEFAULT 'batch_translate',
+    status TEXT NOT NULL DEFAULT 'queued',
+    model TEXT,
+    output_dir TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    started_at TEXT,
+    finished_at TEXT
+);
+
+CREATE TABLE processing_job_pages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES processing_jobs(id) ON DELETE CASCADE,
+    page_number INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    chunks_total INTEGER NOT NULL DEFAULT 0,
+    chunks_done INTEGER NOT NULL DEFAULT 0,
+    chunks_failed INTEGER NOT NULL DEFAULT 0,
+    translation_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE(job_id, page_number)
+);
+
+CREATE INDEX idx_processing_jobs_book ON processing_jobs(book_id);
+CREATE INDEX idx_processing_job_pages_job ON processing_job_pages(job_id);
+""",
+    ),
 ]
 
 

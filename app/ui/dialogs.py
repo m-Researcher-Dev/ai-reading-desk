@@ -282,9 +282,11 @@ class SettingsDialog(QDialog):
         page = QWidget()
         form = QFormLayout(page)
         self.themeCombo = QComboBox()
-        self.themeCombo.addItem("روشن", "light")
-        self.themeCombo.addItem("تاریک", "dark")
-        form.addRow("ظاهر برنامه:", self.themeCombo)
+        self.themeCombo.addItem("روشن — Editorial Light", "light")
+        self.themeCombo.addItem("شبانه — Midnight Research", "dark")
+        self.themeCombo.addItem("کاغذی — Warm Paper", "warm")
+        self.themeCombo.setToolTip("هر سه سبک یک ساختار و چیدمان مشترک دارند و رنگ، سطح و شخصیت بصری را عوض می‌کنند.")
+        form.addRow("سبک ظاهری برنامه:", self.themeCombo)
         self.fontSpin = QSpinBox()
         self.fontSpin.setRange(10, 20)
         self.fontSpin.setSuffix(" px")
@@ -1203,6 +1205,7 @@ def QApplication_process_events() -> None:
 # ============================================================================
 class BatchTranslationDialog(QDialog):
     batch_finished = Signal(bool)
+    openProcessingRequested = Signal(int)
 
     def __init__(self, host, parent=None):
         super().__init__(parent)
@@ -1212,6 +1215,7 @@ class BatchTranslationDialog(QDialog):
         self.book_id = host.current_book_id()
         self._worker: Worker | None = None
         self._chunks_total = 0
+        self.job_id: int | None = None
         self.setWindowTitle("پردازش دسته‌ای صفحات")
         self.resize(600, 520)
 
@@ -1281,6 +1285,26 @@ class BatchTranslationDialog(QDialog):
         self.summaryLabel.setWordWrap(True)
         set_role(self.summaryLabel, "hint")
         root.addWidget(self.summaryLabel)
+
+        self.outputLabel = QLabel("")
+        self.outputLabel.setWordWrap(True)
+        self.outputLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        set_role(self.outputLabel, "hint")
+        self.outputLabel.setVisible(False)
+        root.addWidget(self.outputLabel)
+
+        self.resultButtons = QHBoxLayout()
+        self.historyBtn = QPushButton("رفتن به مرکز پردازش")
+        self.historyBtn.setToolTip("دیدن وضعیت تک‌تک صفحات، ادامه پردازش نیمه‌تمام و تلاش مجدد ناموفق‌ها")
+        self.historyBtn.setVisible(False)
+        self.historyBtn.clicked.connect(self._open_processing)
+        self.outputBtn = QPushButton("باز کردن پوشه خروجی")
+        self.outputBtn.setVisible(False)
+        self.outputBtn.clicked.connect(self._open_output)
+        self.resultButtons.addWidget(self.historyBtn)
+        self.resultButtons.addWidget(self.outputBtn)
+        self.resultButtons.addStretch(1)
+        root.addLayout(self.resultButtons)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -1360,6 +1384,23 @@ class BatchTranslationDialog(QDialog):
 
         book_id = self.book_id
         ctx = self.ctx
+        output_dir = ctx.settings.export_dir()
+        page_numbers = [int(p) for p in range(start, end + 1)]
+        model_label = None
+        try:
+            status = ctx.translation_engine.status()
+            model_label = str(status.get("model") or "") or None
+        except Exception:
+            model_label = None
+        source_file = str((self.host.book or {}).get("file_path") or "")
+        try:
+            self.job_id = ctx.repo.create_processing_job(
+                int(book_id), source_file, start, end, page_numbers, model=model_label, output_dir=output_dir
+            )
+        except Exception as exc:
+            self.summaryLabel.setText(f"ثبت پردازش در تاریخچه ناموفق بود: {exc}")
+            set_role(self.summaryLabel, "error")
+            return
 
         def fn(worker):
             return ctx.translations.batch_translate(
@@ -1368,6 +1409,7 @@ class BatchTranslationDialog(QDialog):
                 progress=lambda i, t, info: worker.progress.emit({"i": i, "total": t, "info": info}),
                 cancel_event=worker.cancel_event,
                 allow_cloud=allow_cloud,
+                job_id=self.job_id,
             )
 
         def on_progress(data):
@@ -1387,17 +1429,42 @@ class BatchTranslationDialog(QDialog):
             self._set_busy(False)
             self.progressBar.setRange(0, max(1, summary["total"]))
             self.progressBar.setValue(summary["processed"])
+            page_rows = summary.get("pages") or []
+            completed_pages = [int(p["page_number"]) for p in page_rows if p.get("status") in ("completed", "skipped")]
+            failed_pages = [int(p["page_number"]) for p in page_rows if p.get("status") == "failed"]
+            pending_pages = [
+                int(p["page_number"]) for p in page_rows if p.get("status") not in ("completed", "skipped", "failed")
+            ]
             line = (
                 f"پایان: {summary['done']} ترجمه جدید، {summary['skipped']} ذخیره‌شده قبلی، "
-                f"{summary['failed']} ناموفق، از {summary['total']} قطعه"
+                f"{summary['failed']} ناموفق، از {summary['total']} قطعه — "
+                f"صفحات تکمیل‌شده: {len(completed_pages)}، ناموفق: {len(failed_pages)}، باقی‌مانده: {len(pending_pages)}"
             )
             if summary.get("cancelled"):
-                line += " — پردازش متوقف شد. با دکمه شروع/ادامه می‌توانید ادامه دهید."
+                line += " — پردازش متوقف شد. با دکمه شروع/ادامه یا از مرکز پردازش می‌توانید ادامه دهید."
                 set_role(self.summaryLabel, "hint")
+            elif failed_pages:
+                set_role(self.summaryLabel, "warning")
             else:
                 set_role(self.summaryLabel, "success")
             self.summaryLabel.setText(line)
+            detail_lines = []
+            if completed_pages:
+                detail_lines.append("صفحات تکمیل‌شده: " + "، ".join(str(p) for p in completed_pages))
+            if failed_pages:
+                detail_lines.append("صفحات ناموفق: " + "، ".join(str(p) for p in failed_pages) + " (در مرکز پردازش قابل تلاش مجدد است)")
+            if pending_pages:
+                detail_lines.append("صفحات باقی‌مانده: " + "، ".join(str(p) for p in pending_pages))
             self.log.appendPlainText("— " + line)
+            for extra in detail_lines:
+                self.log.appendPlainText("  " + extra)
+            self.outputLabel.setText(
+                "ترجمه‌ها در پایگاه داده برنامه ذخیره شدند. خروجی Markdown در این پوشه ساخته می‌شود: "
+                f"{output_dir}"
+            )
+            self.outputLabel.setVisible(True)
+            self.historyBtn.setVisible(True)
+            self.outputBtn.setVisible(True)
             self.batch_finished.emit(True)
 
         def on_error(message):
@@ -1415,6 +1482,9 @@ class BatchTranslationDialog(QDialog):
 
         self._set_busy(True)
         self._refresh_engine_label()
+        self.historyBtn.setVisible(False)
+        self.outputBtn.setVisible(False)
+        self.outputLabel.setVisible(False)
         self.log.clear()
         self.log.appendPlainText(f"شروع پردازش {start} تا {end} — {total} قطعه")
         self.summaryLabel.setText("در حال پردازش... (حداکثر یک درخواست در هر لحظه به مدل محلی)")
@@ -1428,6 +1498,22 @@ class BatchTranslationDialog(QDialog):
         self._worker.cancelled.connect(on_cancelled)
         self._worker.set_cancel_hook(self.ctx.ai.cancel)
         self._worker.start()
+
+    def _open_processing(self) -> None:
+        if self.job_id is not None:
+            self.openProcessingRequested.emit(int(self.job_id))
+
+    def _open_output(self) -> None:
+        job = None
+        if self.job_id is not None:
+            try:
+                job = self.ctx.repo.get_processing_job(int(self.job_id))
+            except Exception:
+                job = None
+        if hasattr(self.host, "open_path_in_explorer"):
+            self.host.open_path_in_explorer(self.ctx.settings.export_dir(), job=job)
+        else:
+            self.ctx.exporter.export_book(int(self.book_id))
 
     def _stop(self) -> None:
         if self._worker is not None and self._worker.isRunning():

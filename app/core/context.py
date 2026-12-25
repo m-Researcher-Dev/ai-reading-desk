@@ -34,6 +34,10 @@ class AppContext:
 
         self.db = Database(self.db_path)
         self.repo = Repository(self.db)
+        try:
+            self.repo.recover_interrupted_jobs()
+        except Exception:
+            pass
         self.settings = Settings(self.repo)
         if export_dir is not None:
             self.settings.set("export_dir", str(export_dir))

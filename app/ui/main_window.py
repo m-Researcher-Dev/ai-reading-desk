@@ -6,9 +6,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -32,10 +35,19 @@ from app.pdf_reader.document import PDFDocument, PDFError
 from .dashboard import DashboardWidget
 from .dialogs import BatchTranslationDialog, FlashcardDialog, SettingsDialog
 from .dictionary_popup import DictionaryPopup
+from .library import LibraryWidget
 from .pdf_view import PdfView
+from .processing import HistoryWidget, PageStatusDialog, ProcessingCenterWidget, page_status_text
 from .study_panel import StudyPanel
-from .theme import apply_theme
+from .theme import THEME_ORDER, apply_theme, normalize_theme
+from .widgets import update_badge
 from .workers import Worker
+
+HOME_PAGE = 0
+READER_PAGE = 1
+LIBRARY_PAGE = 2
+PROCESSING_PAGE = 3
+HISTORY_PAGE = 4
 
 
 class MainWindow(QMainWindow):
@@ -45,6 +57,7 @@ class MainWindow(QMainWindow):
         self.pdf_doc: PDFDocument | None = None
         self.book: dict | None = None
         self._workers: set[Worker] = set()
+        self._page_statuses: dict[int, str] = {}
         self._cloud_confirmed = False
         self._study_started = time.monotonic()
         self._shortcuts: list[QShortcut] = []
@@ -74,12 +87,77 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(250, self.refresh_ai_status)
 
     # ------------------------------------------------------------------ build
+    def _build_sidebar(self) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("sidebar")
+        frame.setFixedWidth(212)
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(10, 14, 10, 12)
+        lay.setSpacing(2)
+
+        brand = QLabel("AI Reading Desk")
+        brand.setObjectName("brandTitle")
+        brand.setAlignment(Qt.AlignRight)
+        brand_sub = QLabel("میز مطالعه هوشمند")
+        brand_sub.setObjectName("brandSub")
+        brand_sub.setAlignment(Qt.AlignRight)
+        lay.addWidget(brand)
+        lay.addWidget(brand_sub)
+        lay.addSpacing(6)
+
+        self._nav_buttons: dict[str, QPushButton] = {}
+
+        def add_section(title: str) -> None:
+            label = QLabel(title)
+            label.setProperty("role", "navSection")
+            label.setAlignment(Qt.AlignRight)
+            lay.addWidget(label)
+
+        def add_nav(key: str, text: str, slot) -> None:
+            btn = QPushButton(text)
+            btn.setObjectName("navButton")
+            btn.setCheckable(True)
+            btn.setAutoExclusive(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, fn=slot: fn())
+            lay.addWidget(btn)
+            self._nav_buttons[key] = btn
+
+        add_section("مطالعه")
+        add_nav("home", "خانه", self.show_dashboard)
+        add_nav("library", "کتابخانه من", self.show_library)
+        add_nav("reader", "خواننده", self.show_reader)
+        add_section("کار و ابزار")
+        add_nav("processing", "مرکز پردازش", lambda: self.show_processing_center())
+        add_nav("history", "تاریخچه ترجمه", self.show_history)
+        add_nav("glossary", "واژه‌نامه", self.open_glossary)
+
+        lay.addStretch(1)
+        self.navEngineLabel = QLabel("")
+        self.navEngineLabel.setObjectName("navBadge")
+        self.navEngineLabel.setWordWrap(True)
+        self.navEngineLabel.setAlignment(Qt.AlignRight)
+        lay.addWidget(self.navEngineLabel)
+        settings_btn = QPushButton("تنظیمات")
+        settings_btn.setObjectName("navButton")
+        settings_btn.setCursor(Qt.PointingHandCursor)
+        settings_btn.clicked.connect(self.open_settings)
+        lay.addWidget(settings_btn)
+        return frame
+
     def _build_ui(self) -> None:
+        container = QWidget()
+        outer = QHBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.sidebar = self._build_sidebar()
+        outer.addWidget(self.sidebar)
         self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        outer.addWidget(self.stack, 1)
+        self.setCentralWidget(container)
 
         # داشبورد
-        self.dashboard = DashboardWidget(self.ctx.repo)
+        self.dashboard = DashboardWidget(self.ctx.repo, ctx=self.ctx)
         self.stack.addWidget(self.dashboard)
 
         # صفحه مطالعه
@@ -128,6 +206,13 @@ class MainWindow(QMainWindow):
         self.bookmarkBtn.setCheckable(True)
         self.bookmarkBtn.setToolTip("نشان‌گذاری این صفحه (Ctrl+B)")
         bar_layout.addWidget(self.bookmarkBtn)
+        self.pageStatusLabel = QLabel("")
+        self.pageStatusLabel.setProperty("role", "badge")
+        self.pageStatusLabel.setToolTip("وضعیت این صفحه در جدیدترین پردازش دسته‌ای")
+        bar_layout.addWidget(self.pageStatusLabel)
+        self.pagesStatusBtn = QPushButton("وضعیت صفحات")
+        self.pagesStatusBtn.setToolTip("فهرست صفحات پردازش‌شده و وضعیت هر صفحه")
+        bar_layout.addWidget(self.pagesStatusBtn)
         bar_layout.addStretch(1)
 
         self.searchEdit = QLineEdit()
@@ -172,6 +257,16 @@ class MainWindow(QMainWindow):
         reader_layout.addWidget(self.splitter, 1)
         self.stack.addWidget(reader)
 
+        # کتابخانه من
+        self.library = LibraryWidget(self.ctx.repo)
+        self.stack.addWidget(self.library)
+
+        # مرکز پردازش و تاریخچه ترجمه
+        self.processingCenter = ProcessingCenterWidget(self)
+        self.stack.addWidget(self.processingCenter)
+        self.history = HistoryWidget(self)
+        self.stack.addWidget(self.history)
+
         # نوار ابزار بالا
         toolbar = QToolBar("ابزارها", self)
         toolbar.setMovable(False)
@@ -199,7 +294,7 @@ class MainWindow(QMainWindow):
         self.act_dashboard = add_action("داشبورد", self.show_dashboard)
         self.act_export = add_action("خروجی Markdown", self.export_markdown, tooltip="خروجی کامل سازگار با Obsidian")
         self.act_settings = add_action("تنظیمات", self.open_settings, "Ctrl+,", tooltip="تنظیمات، دیکشنری‌ها، Ollama و پشتیبان‌گیری")
-        self.act_theme = add_action("تغییر تم", self.toggle_theme, tooltip="جابه‌جایی بین حالت روشن و تاریک")
+        self.act_theme = add_action("تغییر تم", self.toggle_theme, tooltip="جابه‌جایی بین سه سبک بصری: روشن، شبانه، کاغذی")
         self.act_panel = add_action("پنل مطالعه", self.toggle_panel, checkable=True, checked=True, tooltip="نمایش یا پنهان‌کردن پنل کناری")
 
         spacer = QWidget()
@@ -216,6 +311,15 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- signals
     def _connect_signals(self) -> None:
         self.dashboard.openBookRequested.connect(self.open_book_by_id)
+        self.dashboard.openProcessingRequested.connect(self.show_processing_center)
+        self.dashboard.openProcessingCenterRequested.connect(lambda: self.show_processing_center())
+        self.dashboard.openPdfRequested.connect(self.open_pdf_dialog)
+        self.library.openBookRequested.connect(self.open_book_by_id)
+        self.library.openPdfRequested.connect(self.open_pdf_dialog)
+        self.processingCenter.openPageRequested.connect(self.open_book_page)
+        self.processingCenter.jobFinished.connect(self._on_processing_finished)
+        self.history.openPageRequested.connect(self.open_book_page)
+        self.pagesStatusBtn.clicked.connect(self.show_page_status_dialog)
         self.prevBtn.clicked.connect(lambda: self._go_page_relative(-1))
         self.nextBtn.clicked.connect(lambda: self._go_page_relative(1))
         self.pageEdit.returnPressed.connect(self._go_to_page_from_edit)
@@ -330,13 +434,20 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- settings
     def apply_settings(self, initial: bool = False) -> None:
         app = QApplication.instance()
+        theme = normalize_theme(str(self.ctx.settings.get("theme") or "light"))
         if app is not None:
-            apply_theme(app, str(self.ctx.settings.get("theme") or "light"), int(self.ctx.settings.get("font_size") or 13))
+            apply_theme(app, theme, int(self.ctx.settings.get("font_size") or 13))
         self.refresh_ai_status()
         try:
             self.panel.translation_tab.refresh_engine_status()
         except Exception:
             pass
+        try:
+            self.dashboard.refresh_engine_status()
+        except Exception:
+            pass
+        if self.pdf_doc is not None:
+            self._update_page_status_badge(self.view.page_number)
         if not initial:
             self.status_message("تنظیمات ذخیره شد.", 4000)
 
@@ -354,15 +465,30 @@ class MainWindow(QMainWindow):
             self.aiStatusBtn.setText(f"Ollama متصل — {status.get('selected_model') or 'بدون مدل متنی'}")
         else:
             self.aiStatusBtn.setText("Ollama قطع — حالت آفلاین")
+        engine_text = ""
+        try:
+            engine_status = self.ctx.translation_engine.status()
+            if engine_status.get("installed"):
+                engine_text = "Hy-MT3 آماده" if engine_status.get("state") in ("ready", "ok") else str(engine_status.get("state_fa") or "Hy-MT3")
+            else:
+                engine_text = "Hy-MT3 نصب نیست"
+        except Exception:
+            engine_text = ""
+        try:
+            self.navEngineLabel.setText(f"موتور ترجمه: {engine_text}" if engine_text else "")
+        except Exception:
+            pass
 
     def toggle_theme(self) -> None:
-        current = str(self.ctx.settings.get("theme") or "light")
-        new_theme = "dark" if current == "light" else "light"
+        current = normalize_theme(str(self.ctx.settings.get("theme") or "light"))
+        try:
+            new_theme = THEME_ORDER[(THEME_ORDER.index(current) + 1) % len(THEME_ORDER)]
+        except ValueError:
+            new_theme = "light"
         self.ctx.settings.set("theme", new_theme)
-        app = QApplication.instance()
-        if app is not None:
-            apply_theme(app, new_theme, int(self.ctx.settings.get("font_size") or 13))
-        self.status_message("حالت تاریک فعال شد." if new_theme == "dark" else "حالت روشن فعال شد.", 3000)
+        self.apply_settings()
+        labels = {"light": "روشن — Editorial Light", "dark": "شبانه — Midnight Research", "warm": "کاغذی — Warm Paper"}
+        self.status_message(f"سبک ظاهری فعال شد: {labels.get(new_theme, new_theme)}", 3000)
 
     def toggle_panel(self, visible: bool) -> None:
         self.panel.setVisible(bool(visible))
@@ -397,13 +523,124 @@ class MainWindow(QMainWindow):
         self.show_dashboard()
         self.status_message("پایگاه داده از فایل پشتیبان بازیابی شد.", 6000)
 
-    # -------------------------------------------------------------- dashboard
+    # ------------------------------------------------------------- navigation
+    def _set_page(self, index: int, nav_key: str | None = None) -> None:
+        self.stack.setCurrentIndex(index)
+        if nav_key and nav_key in self._nav_buttons:
+            self._nav_buttons[nav_key].setChecked(True)
+
     def show_dashboard(self) -> None:
         try:
             self.dashboard.refresh()
         except Exception as exc:
             self.status_message(f"بارگذاری داشبورد ناموفق بود: {exc}", 6000)
-        self.stack.setCurrentIndex(0)
+        self._set_page(HOME_PAGE, "home")
+
+    def show_library(self) -> None:
+        try:
+            self.library.refresh()
+        except Exception as exc:
+            self.status_message(f"بارگذاری کتابخانه ناموفق بود: {exc}", 6000)
+        self._set_page(LIBRARY_PAGE, "library")
+
+    def show_reader(self) -> None:
+        if self.pdf_doc is None:
+            self.status_message("برای خواندن، ابتدا یک کتاب PDF باز کنید.", 4000)
+            self.show_library()
+            return
+        self._set_page(READER_PAGE, "reader")
+
+    def show_processing_center(self, job_id: int | None = None) -> None:
+        try:
+            self.processingCenter.refresh()
+            if job_id is not None:
+                self.processingCenter.select_job(int(job_id))
+        except Exception as exc:
+            self.status_message(f"بارگذاری مرکز پردازش ناموفق بود: {exc}", 6000)
+        self._set_page(PROCESSING_PAGE, "processing")
+
+    def show_history(self) -> None:
+        try:
+            self.history.refresh()
+        except Exception as exc:
+            self.status_message(f"بارگذاری تاریخچه ترجمه ناموفق بود: {exc}", 6000)
+        self._set_page(HISTORY_PAGE, "history")
+
+    def open_glossary(self) -> None:
+        if self.pdf_doc is None:
+            self.status_message("واژه‌نامه سند پس از باز کردن یک کتاب در دسترس است؛ واژه‌نامه عمومی و حوزه‌ها هم از همان‌جا قابل مدیریت‌اند.", 5000)
+            self.show_library()
+            return
+        self._set_page(READER_PAGE, "reader")
+        self.panel.select_tab(4)
+
+    def open_book_page(self, book_id: int, page_number: int) -> None:
+        self.open_book_by_id(int(book_id))
+        if self.pdf_doc is None or self.book is None or int(self.book["id"]) != int(book_id):
+            return
+        target = max(1, min(self.pdf_doc.page_count, int(page_number)))
+        self.view.go_to_page(target)
+        self.scrollArea.verticalScrollBar().setValue(0)
+        self._on_page_changed(target)
+        self._set_page(READER_PAGE, "reader")
+
+    def _on_processing_finished(self, job_id: int) -> None:
+        self._page_statuses = {}
+        if self.book and self.pdf_doc is not None:
+            try:
+                self._page_statuses = self.ctx.repo.latest_job_page_statuses(int(self.book["id"]))
+            except Exception:
+                pass
+            self._update_page_status_badge(self.view.page_number)
+        try:
+            self.dashboard.refresh()
+        except Exception:
+            pass
+        self.status_message(f"پردازش #{job_id} به‌روزرسانی شد. نتیجه را در «مرکز پردازش» ببینید.", 5000)
+
+    def _update_page_status_badge(self, page_number: int) -> None:
+        status = self._page_statuses.get(int(page_number))
+        if not status:
+            update_badge(self.pageStatusLabel, "پردازش‌نشده", None)
+            return
+        text, tone = page_status_text(status)
+        update_badge(self.pageStatusLabel, text, tone)
+
+    def show_page_status_dialog(self) -> None:
+        if self.pdf_doc is None or self.book is None:
+            self.status_message("ابتدا یک کتاب باز کنید.", 3000)
+            return
+        dialog = PageStatusDialog(
+            self.ctx.repo, int(self.book["id"]), self.pdf_doc.page_count, self.view.page_number, self
+        )
+        dialog.pageSelected.connect(self._jump_to_page)
+        dialog.exec()
+
+    def _jump_to_page(self, page_number: int) -> None:
+        if self.pdf_doc is None:
+            return
+        target = max(1, min(self.pdf_doc.page_count, int(page_number)))
+        self.view.go_to_page(target)
+        self.scrollArea.verticalScrollBar().setValue(0)
+        self._on_page_changed(target)
+
+    def open_path_in_explorer(self, target: str | None, job: dict | None = None) -> None:
+        """ساخت خروجی Markdown کتاب (در صورت وجود) و باز کردن پوشه خروجی در File Manager."""
+        path_text = str(target or self.ctx.settings.export_dir())
+        folder = Path(path_text)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.status_message(f"ساخت پوشه خروجی ناموفق بود: {exc}", 5000)
+            return
+        if job is not None:
+            try:
+                exported = self.ctx.exporter.export_book(int(job["book_id"]))
+                folder = Path(exported)
+                self.status_message(f"خروجی Markdown ساخته شد: {folder}", 5000)
+            except Exception as exc:
+                self.status_message(f"ساخت خروجی Markdown ناموفق بود: {exc}", 5000)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
 
     # -------------------------------------------------------------------- PDF
     def eventFilter(self, obj, event) -> bool:
@@ -464,8 +701,12 @@ class MainWindow(QMainWindow):
             return
         self.book = self.ctx.repo.get_book(book_id)
         progress = self.ctx.repo.get_progress(book_id)
+        try:
+            self._page_statuses = self.ctx.repo.latest_job_page_statuses(book_id)
+        except Exception:
+            self._page_statuses = {}
 
-        self.stack.setCurrentIndex(1)
+        self._set_page(READER_PAGE, "reader")
         self.searchEdit.clear()
         self.hitLabel.setText("")
         self.view.clear_search()
@@ -534,6 +775,7 @@ class MainWindow(QMainWindow):
         self.pageEdit.setText(str(page_number))
         total = self.pdf_doc.page_count if self.pdf_doc is not None else 0
         self.totalLabel.setText(f"/ {total}")
+        self._update_page_status_badge(page_number)
         if self.book and self.pdf_doc is not None:
             book_id = int(self.book["id"])
             try:
@@ -616,8 +858,8 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------------- search
     def _focus_search(self) -> None:
-        if self.stack.currentIndex() == 0 and self.pdf_doc is not None:
-            self.stack.setCurrentIndex(1)
+        if self.stack.currentIndex() != READER_PAGE and self.pdf_doc is not None:
+            self._set_page(READER_PAGE, "reader")
         self.searchEdit.setFocus()
         self.searchEdit.selectAll()
 
@@ -859,7 +1101,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "پردازش دسته‌ای", "ابتدا یک کتاب PDF باز کنید.")
             return
         dialog = BatchTranslationDialog(self, self)
-        dialog.batch_finished.connect(lambda _ok: self.panel.translation_tab.refresh_history())
+
+        def on_batch_finished(ok: bool) -> None:
+            self.panel.translation_tab.refresh_history()
+            self._on_processing_finished(getattr(dialog, "job_id", 0) or 0)
+            try:
+                self.processingCenter.refresh()
+            except Exception:
+                pass
+
+        dialog.batch_finished.connect(on_batch_finished)
+        dialog.openProcessingRequested.connect(self.show_processing_center)
         dialog.exec()
 
     def open_flashcard_dialog(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from app.ai_engine.manager import AIManager
@@ -331,8 +332,13 @@ class TranslationService:
         cancel_event: threading.Event | None = None,
         model: str | None = None,
         allow_cloud: bool = False,
+        job_id: int | None = None,
     ) -> dict[str, Any]:
-        """پردازش مرحله‌به‌مرحله قطعات. قطعات ذخیره‌شده دوباره پردازش نمی‌شوند."""
+        """پردازش مرحله‌به‌مرحله قطعات. قطعات ذخیره‌شده دوباره پردازش نمی‌شوند.
+
+        اگر job_id داده شود، وضعیت هر صفحه در processing_job_pages ثبت می‌شود
+        تا پس از توقف یا بسته‌شدن برنامه قابل بازیابی و ادامه باشد.
+        """
         chunks = self.build_chunks(pages)
         total = len(chunks)
         results: list[dict[str, Any]] = []
@@ -340,13 +346,52 @@ class TranslationService:
         done = 0
         failed = 0
         cancelled = False
+
+        def stamp() -> str:
+            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        page_stats: dict[int, dict[str, Any]] = {}
+        for chunk in chunks:
+            st = page_stats.setdefault(
+                chunk["page"], {"total": 0, "handled": 0, "done": 0, "failed": 0, "skipped": 0, "errors": []}
+            )
+            st["total"] += 1
+        previous_status: dict[int, str] = {}
+        if job_id is not None:
+            previous_status = {
+                int(p["page_number"]): str(p["status"]) for p in self.repo.list_job_pages(job_id)
+            }
+            self.repo.update_processing_job(job_id, status="running", started_at=stamp(), error=None)
+
+        def sync_page(page: int, status: str | None = None) -> None:
+            if job_id is None:
+                return
+            st = page_stats[page]
+            error = "; ".join(st["errors"][:3]) if st["errors"] else None
+            self.repo.set_job_page_status(
+                job_id,
+                page,
+                status or "processing",
+                chunks_total=st["total"],
+                chunks_done=st["done"] + st["skipped"],
+                chunks_failed=st["failed"],
+                translation_count=st["done"] + st["skipped"],
+                error=error,
+            )
+
         for index, chunk in enumerate(chunks):
+            page = int(chunk["page"])
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
+            if job_id is not None and page_stats[page]["handled"] == 0:
+                sync_page(page, "processing")
             existing = self.repo.find_translation(book_id, chunk["page"], chunk["text"])
             if existing and existing.get("scope") == "batch":
                 skipped += 1
+                st = page_stats[page]
+                st["skipped"] += 1
+                st["handled"] += 1
                 info = {
                     "index": index,
                     "page": chunk["page"],
@@ -358,6 +403,11 @@ class TranslationService:
                 results.append(info)
                 if progress is not None:
                     progress(index + 1, total, info)
+                if st["handled"] >= st["total"]:
+                    if st["skipped"] == st["total"]:
+                        sync_page(page, "completed" if previous_status.get(page) == "completed" else "skipped")
+                    else:
+                        sync_page(page, "completed")
                 continue
             try:
                 data = self.translate_selection(
@@ -381,11 +431,14 @@ class TranslationService:
                     "translation": data["translation"],
                     "cached": data.get("cached", False),
                 }
+                page_stats[page]["done"] += 1
             except CancelledError:
                 cancelled = True
                 break
             except (AIError, ValueError) as exc:
                 failed += 1
+                page_stats[page]["failed"] += 1
+                page_stats[page]["errors"].append(str(exc))
                 info = {
                     "index": index,
                     "page": chunk["page"],
@@ -395,6 +448,8 @@ class TranslationService:
                 }
             except Exception as exc:  # خطای غیرمنتظره نباید کل پردازش را متوقف کند
                 failed += 1
+                page_stats[page]["failed"] += 1
+                page_stats[page]["errors"].append(f"خطای غیرمنتظره: {exc}")
                 info = {
                     "index": index,
                     "page": chunk["page"],
@@ -402,9 +457,39 @@ class TranslationService:
                     "status": "failed",
                     "error": f"خطای غیرمنتظره: {exc}",
                 }
+            page_stats[page]["handled"] += 1
             results.append(info)
             if progress is not None:
                 progress(index + 1, total, info)
+            st = page_stats[page]
+            if st["handled"] >= st["total"]:
+                if st["failed"] and st["done"] + st["skipped"] == 0:
+                    sync_page(page, "failed")
+                elif st["failed"]:
+                    # بخشی از صفحه ترجمه شد؛ با Retry فقط قطعات ناموفق دوباره ترجمه می‌شوند
+                    sync_page(page, "failed")
+                else:
+                    sync_page(page, "completed")
+
+        # صفحه‌هایی که وسط کار ماندند در انتظار ادامه می‌مانند
+        for page, st in page_stats.items():
+            if st["handled"] < st["total"]:
+                sync_page(page, "pending")
+
+        summary_pages: list[dict[str, Any]] = []
+        if job_id is not None:
+            if cancelled:
+                self.repo.update_processing_job(job_id, status="cancelled", finished_at=stamp())
+            elif failed:
+                self.repo.update_processing_job(
+                    job_id,
+                    status="failed",
+                    finished_at=stamp(),
+                    error=f"{failed} قطعه ناموفق بود",
+                )
+            else:
+                self.repo.update_processing_job(job_id, status="completed", finished_at=stamp(), error=None)
+            summary_pages = self.repo.list_job_pages(job_id)
         return {
             "total": total,
             "processed": len(results),
@@ -413,4 +498,6 @@ class TranslationService:
             "failed": failed,
             "cancelled": cancelled,
             "results": results,
+            "job_id": job_id,
+            "pages": summary_pages,
         }

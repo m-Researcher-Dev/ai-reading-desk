@@ -21,6 +21,33 @@ def set_role(widget, role: str) -> None:
         pass
 
 
+def set_tone(widget, tone: str | None) -> None:
+    """رنگ معنایی (success/warning/error/info/primary) را روی ویجت اعمال می‌کند."""
+    widget.setProperty("tone", tone or "")
+    try:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+    except Exception:
+        pass
+
+
+def make_badge(text: str, tone: str | None = None):
+    """برچسب کوچک وضعیت (Status Badge) با رنگ معنایی."""
+    from PySide6.QtWidgets import QLabel
+
+    badge = QLabel(text)
+    badge.setProperty("role", "badge")
+    if tone:
+        badge.setProperty("tone", tone)
+    return badge
+
+
+def update_badge(badge, text: str, tone: str | None = None) -> None:
+    badge.setText(text)
+    set_tone(badge, tone)
+    set_role(badge, "badge")
+
+
 def ltr(text: str) -> str:
     return f'<div dir="ltr" style="text-align:left">{text}</div>'
 
